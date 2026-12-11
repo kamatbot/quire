@@ -1,0 +1,58 @@
+name: Quire
+options:
+  deploymentTarget:
+    macOS: "26.0"
+packages:
+  LibraryCore:
+    path: ../Packages/LibraryCore
+  ReaderKit:
+    path: ../Packages/ReaderKit
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    SWIFT_STRICT_CONCURRENCY: complete
+    ARCHS: arm64
+    EXCLUDED_ARCHS: x86_64
+    CODE_SIGN_STYLE: Manual
+    CODE_SIGN_IDENTITY: "-"
+    AD_HOC_CODE_SIGNING_ALLOWED: YES
+    DEVELOPMENT_TEAM: ""
+    MARKETING_VERSION: "1.0"
+    CURRENT_PROJECT_VERSION: 11
+targets:
+  Quire:
+    type: application
+    platform: macOS
+    sources: [Sources, Resources]
+    dependencies:
+      - package: LibraryCore
+      - package: ReaderKit
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: app.quire.reader
+        PRODUCT_NAME: Quire
+        CODE_SIGN_IDENTITY: Apple Development
+        DEVELOPMENT_TEAM: B4F73U5RGR # set your own team to sign locally
+        CODE_SIGN_STYLE: Automatic
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_FILE: Info.plist # document types (Open in / Open With); merged with the generated keys
+        INFOPLIST_KEY_CFBundleDisplayName: Quire
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        # macOS always passes the original file (we only read it); it rejects NO.
+        INFOPLIST_KEY_LSSupportsOpeningDocumentsInPlace: YES
+        INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.books
+        CODE_SIGN_ENTITLEMENTS: Quire.entitlements
+        ENABLE_HARDENED_RUNTIME: YES
+    scheme:
+      testTargets: [QuireTests]
+  QuireTests:
+    type: bundle.unit-test
+    platform: macOS
+    # Not hosted: compiles the app's non-UI model file directly, so tests never open the user's real library.
+    sources: [Tests, Sources/BookWindow.swift, Sources/Nocturne.swift]
+    dependencies:
+      - package: LibraryCore
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: app.quire.reader.tests
+        GENERATE_INFOPLIST_FILE: YES
