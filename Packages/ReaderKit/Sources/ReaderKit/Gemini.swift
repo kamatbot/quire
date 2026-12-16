@@ -2,13 +2,20 @@
 // Copyright (C) 2026 The Quire authors
 
 import Foundation
+import ImageIO
+import UniformTypeIdentifiers
 import LibraryCore
 import Observation
 import SwiftUI
 
-/// Gemini image calls (Nano Banana 3). Only maps and portraits use it; everything else stays on-device.
-/// Only prompts written on the device (and the app's own map drawing) leave it, never book text.
+/// Gemini image calls (Nano Banana 3). Only maps, portraits, and explicitly consented scenes use it;
+/// everything else stays on-device. Only prompts written on the device (and the app's own map/reference drawing)
+/// leave it, never book text. API keys and raw outgoing prompts are never logged.
 enum Gemini {
+    static let providerName = "Google Gemini (Nano Banana 3)"
+    static let chargesAndPrivacyNotice =
+        "Google may charge your AI Studio account for each request. Gemini receives the prompt below and any reference image you select. Leave private notes and book passages out of the prompt."
+
     /// The person's own API key, entered in reading settings and kept in the Keychain; nil until they add one.
     /// Never built into the app.
     @MainActor static var key: String? { Saved.shared.key }
@@ -23,44 +30,154 @@ enum Gemini {
 
     /// Whether Google accepts `key` (lists the models it can use). False when offline too.
     @concurrent static func accepts(_ key: String) async -> Bool {
+        let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
         var req = URLRequest(url: URL(string: "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1")!)
-        req.setValue(key, forHTTPHeaderField: "x-goog-api-key")
+        req.setValue(trimmed, forHTTPHeaderField: "x-goog-api-key")
         req.timeoutInterval = 20
         return (try? await URLSession.shared.data(for: req)).map { ($0.1 as? HTTPURLResponse)?.statusCode == 200 } ?? false
     }
 
-    struct Failure: LocalizedError { let message: String; var errorDescription: String? { message } }
+    enum FailureKind: Sendable, Equatable {
+        case missingKey
+        case declinedConsent
+        case offline
+        case unsupportedLanguage
+        case refusal
+        case quotaExceeded
+        case cancelled
+        case other
+    }
 
-    /// One image for `prompt`, optionally redrawing `input` (PNG). `aspect` is Gemini's `"1:1"`, `"4:3"`, `"3:2"`….
-    /// Returns the image bytes and their file extension.
-    @concurrent static func image(_ prompt: String, aspect: String, input: Data? = nil, key: String) async throws -> (data: Data, ext: String) {
+    struct Failure: LocalizedError, Sendable, Equatable {
+        let kind: FailureKind
+        let message: String
+        var errorDescription: String? { message }
+
+        init(kind: FailureKind = .other, message: String) {
+            self.kind = kind
+            self.message = message
+        }
+    }
+
+    /// One image for `prompt`, optionally redrawing `input` (PNG). `aspect` is Gemini's `"1:1"`, `"4:3"`, `"3:2"`, `"9:16"`….
+    /// Returns the image bytes and their file extension. Never logs `key` or `prompt`.
+    @concurrent static func image(
+        _ prompt: String,
+        aspect: String,
+        input: Data? = nil,
+        key: String,
+        session: URLSession = .shared
+    ) async throws -> (data: Data, ext: String) {
+        try Task.checkCancellation()
+        let trimmedKey = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedKey.isEmpty else {
+            throw Failure(kind: .missingKey, message: "Add a Google AI Studio Gemini API key before generating.")
+        }
+
         var req = URLRequest(url: URL(string: "https://generativelanguage.googleapis.com/v1beta/models/gemini-nano-banana-3:generateContent")!)
         req.httpMethod = "POST"
         req.timeoutInterval = 180
-        req.setValue(key, forHTTPHeaderField: "x-goog-api-key")
+        req.setValue(trimmedKey, forHTTPHeaderField: "x-goog-api-key")
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         var parts: [[String: Any]] = [["text": prompt]]
-        if let input { parts.insert(["inlineData": ["mimeType": "image/png", "data": input.base64EncodedString()]], at: 0) }
+        if let input {
+            guard let source = CGImageSourceCreateWithData(input as CFData, nil),
+                  let type = CGImageSourceGetType(source),
+                  let mime = UTType(type as String)?.preferredMIMEType else {
+                throw Failure(kind: .other, message: "Choose a readable reference image or remove it.")
+            }
+            parts.insert(["inlineData": ["mimeType": mime, "data": input.base64EncodedString()]], at: 0)
+        }
         req.httpBody = try JSONSerialization.data(withJSONObject: [
             "contents": [["parts": parts]],
             "generationConfig": ["responseModalities": ["IMAGE"], "imageConfig": ["aspectRatio": aspect]]])
-        let (data, response) = try await URLSession.shared.data(for: req)
-        let reply = try? JSONDecoder().decode(Reply.self, from: data)
-        guard let inline = reply?.candidates?.first?.content?.parts?.compactMap(\.inlineData).first,
-              let image = Data(base64Encoded: inline.data) else {
-            throw Failure(message: reply?.error?.message ?? reply?.candidates?.first?.finishReason
-                          ?? "HTTP \((response as? HTTPURLResponse)?.statusCode ?? 0)")
+
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await session.data(for: req)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let urlError as URLError {
+            if urlError.code == .cancelled {
+                throw CancellationError()
+            }
+            switch urlError.code {
+            case .notConnectedToInternet, .networkConnectionLost, .timedOut,
+                 .cannotFindHost, .cannotConnectToHost, .dnsLookupFailed,
+                 .dataNotAllowed, .internationalRoamingOff:
+                throw Failure(
+                    kind: .offline,
+                    message: "You appear to be offline or Google Gemini couldn’t be reached. Check your connection and try again."
+                )
+            default:
+                throw Failure(kind: .other, message: urlError.localizedDescription)
+            }
         }
-        return (image, inline.mimeType == "image/png" ? "png" : "jpg")
+
+        try Task.checkCancellation()
+        let statusCode = (response as? HTTPURLResponse)?.statusCode ?? 0
+        let reply = try? JSONDecoder().decode(Reply.self, from: data)
+        if let inline = reply?.candidates?.first?.content?.parts?.compactMap(\.inlineData).first,
+           let image = Data(base64Encoded: inline.data), !image.isEmpty {
+            return (image, inline.mimeType == "image/png" ? "png" : "jpg")
+        }
+
+        throw classifyFailure(statusCode: statusCode, reply: reply)
     }
 
-    private struct Reply: Decodable {
+    static func classifyFailure(statusCode: Int, reply: Reply?) -> Failure {
+        let errorMessage = reply?.error?.message
+        let finishReason = reply?.candidates?.first?.finishReason
+        let blockReason = reply?.promptFeedback?.blockReason
+        let combined = [errorMessage, finishReason, blockReason]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .joined(separator: " · ")
+        let lower = combined.lowercased()
+
+        if statusCode == 429 || lower.contains("quota") || lower.contains("rate limit") || lower.contains("resource_exhausted") || lower.contains("billing") {
+            return Failure(
+                kind: .quotaExceeded,
+                message: errorMessage ?? "Google Gemini quota or rate limit was reached. Check your Google AI Studio billing/quota or try again later."
+            )
+        }
+        if blockReason != nil
+            || ["safety", "prohibited", "block", "recitation", "spii"].contains(where: { lower.contains($0) })
+            || lower.contains("refused") {
+            return Failure(
+                kind: .refusal,
+                message: errorMessage ?? "Google Gemini declined to generate this scene (\(finishReason ?? blockReason ?? "safety policy")). Try adjusting your synopsis."
+            )
+        }
+        if lower.contains("unsupported language") || lower.contains("language") && lower.contains("support") || lower.contains("locale") {
+            return Failure(
+                kind: .unsupportedLanguage,
+                message: errorMessage ?? "Google Gemini reported an unsupported prompt language. Try rewriting your scene synopsis in English."
+            )
+        }
+        if statusCode == 401 || (statusCode == 403 && lower.contains("api key")) || lower.contains("api_key_invalid") {
+            return Failure(
+                kind: .missingKey,
+                message: errorMessage ?? "Google Gemini rejected your API key. Update or replace it in Gemini settings."
+            )
+        }
+        return Failure(
+            kind: .other,
+            message: combined.isEmpty ? "HTTP \(statusCode)" : combined
+        )
+    }
+
+    struct Reply: Decodable {
         struct Inline: Decodable { let mimeType: String; let data: String }
         struct Part: Decodable { let inlineData: Inline? }
         struct Content: Decodable { let parts: [Part]? }
         struct Candidate: Decodable { let content: Content?; let finishReason: String? }
+        struct PromptFeedback: Decodable { let blockReason: String? }
         struct Failure: Decodable { let message: String }
         let candidates: [Candidate]?
+        let promptFeedback: PromptFeedback?
         let error: Failure?
     }
 }
@@ -83,7 +200,7 @@ struct GeminiKeySheet: View {
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             Link("Get a Key at Google AI Studio", destination: URL(string: "https://aistudio.google.com/apikey")!)
-            if let saved = Gemini.key { // say a key is there and which one, never show it
+            if let saved = Gemini.key { // like FitOdds Breathe: say a key is there and which one, never show it
                 Label("Key saved on this device ••••\(saved.suffix(4))", systemImage: "key.fill")
                     .monospacedDigit()
             }

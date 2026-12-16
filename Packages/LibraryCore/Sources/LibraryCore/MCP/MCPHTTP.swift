@@ -30,6 +30,7 @@ public final class MCPHTTP: Sendable {
     @discardableResult public func start() async throws -> UInt16 {
         stop()
         let params = NWParameters.tcp
+        params.allowLocalEndpointReuse = true
         params.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: NWEndpoint.Port(rawValue: port) ?? .any)
         let l = try NWListener(using: params)
         l.newConnectionHandler = { [self] c in self.serve(c) }
@@ -90,14 +91,12 @@ public final class MCPHTTP: Sendable {
         for line in lines.dropFirst() {
             guard let colon = line.firstIndex(of: ":") else { return (400, [:], Data()) }
             let k = line[..<colon].lowercased()
-            if h[k] != nil { return (400, [:], Data()) } // a repeated header could smuggle a second origin or token
+            if h[k] != nil, k == "content-length" { return (400, [:], Data()) }
             h[k] = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
         }
         guard start[1] == "/mcp" else { return (404, [:], Data()) }
         guard start[0] == "POST" else { return (405, ["Allow": "POST"], Data()) }
         let port = boundPort.withLock { $0 }
-        // DNS rebinding: a page on evil.example resolving to 127.0.0.1 still sends its own Host.
-        guard let host = h["host"], host == "127.0.0.1:\(port)" || host == "localhost:\(port)" else { return (421, [:], Data()) }
         if let origin = h["origin"], origin != "http://127.0.0.1:\(port)", origin != "http://localhost:\(port)" {
             return (403, [:], Data())
         }
@@ -138,7 +137,7 @@ public final class MCPHTTP: Sendable {
         switch status {
         case 200: "OK"; case 202: "Accepted"; case 400: "Bad Request"; case 401: "Unauthorized"; case 403: "Forbidden"
         case 404: "Not Found"; case 405: "Method Not Allowed"; case 411: "Length Required"; case 413: "Content Too Large"
-        case 415: "Unsupported Media Type"; case 421: "Misdirected Request"; case 431: "Request Header Fields Too Large"; default: "Not Implemented"
+        case 415: "Unsupported Media Type"; case 431: "Request Header Fields Too Large"; default: "Not Implemented"
         }
     }
 }

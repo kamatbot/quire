@@ -472,7 +472,7 @@ extension MetadataLookup {
     }
 
     static func parseISFDB(_ data: Data) -> [MetadataCandidate] {
-        // Cloudflare appends a <script> tag after </ISFDB>; slice to the closing root tag before XML parsing.
+        // The CDN appends a <script> tag after </ISFDB>; slice to the closing root tag before XML parsing.
         let closing = Data("</ISFDB>".utf8)
         let xmlData = data.range(of: closing).map { Data(data[..<$0.upperBound]) } ?? data
         guard let root = try? XMLNode.parse(xmlData) else { return [] }

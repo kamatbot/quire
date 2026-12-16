@@ -97,6 +97,9 @@ struct AnnotationEditorSheet: View {
 struct HighlightsList: View {
     let model: EPUBReaderModel
     let close: () -> Void
+    @State private var showQuotePicker = false
+    @State private var shareCardPresentation: QuoteCardPresentation?
+    @State private var editingState: AnnotationEditorState?
 
     private var highlights: [Annotation] {
         model.annotations.filter { $0.type == "highlight" || $0.type == "note" }
@@ -120,6 +123,14 @@ struct HighlightsList: View {
                         row(annotation)
                     }
                     .buttonStyle(.plain)
+                    .swipeActions(edge: .leading, allowsFullSwipe: false) {
+                        Button {
+                            beginEditing(annotation)
+                        } label: {
+                            Label("Edit Note", systemImage: "pencil")
+                        }
+                        .tint(.accentColor)
+                    }
                     .swipeActions(edge: .trailing, allowsFullSwipe: true) {
                         Button(role: .destructive) {
                             Task { await model.deleteAnnotation(id: annotation.id) }
@@ -128,11 +139,47 @@ struct HighlightsList: View {
                         }
                     }
                     .contextMenu {
+                        if let text = annotation.text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            let quoteOnly = QuoteShareSupport.quoteOnlyShareText(
+                                quote: text,
+                                bookTitle: model.title,
+                                authors: model.authors
+                            )
+                            if !quoteOnly.isEmpty {
+                                ShareLink(item: quoteOnly) {
+                                    Label("Share Quote", systemImage: "square.and.arrow.up")
+                                }
+                            }
+                            Button {
+                                model.markQuoteCardsSeen()
+                                model.offerQuoteCard = false
+                                shareCardPresentation = QuoteShareSupport.quoteCardPresentation(
+                                    quote: text,
+                                    bookTitle: model.title,
+                                    authors: model.authors,
+                                    coverData: model.coverData
+                                )
+                            } label: {
+                                Label("Share Quote Card", systemImage: "rectangle.portrait.on.rectangle.angled")
+                            }
+                            if let note = annotation.note?.trimmingCharacters(in: .whitespacesAndNewlines), !note.isEmpty {
+                                Button {
+                                    shareCardPresentation = QuoteShareSupport.quoteWithNoteImagePresentation(
+                                        quote: text,
+                                        bookTitle: model.title,
+                                        authors: model.authors,
+                                        note: note,
+                                        coverData: model.coverData
+                                    )
+                                } label: {
+                                    Label("Share Quote + Private Note Image", systemImage: "note.text")
+                                }
+                            }
+                        }
                         Button {
-                            close()
-                            model.openAnnotation(id: annotation.id)
+                            beginEditing(annotation)
                         } label: {
-                            Label("Edit", systemImage: "pencil")
+                            Label("Edit Note", systemImage: "pencil")
                         }
                         Button(role: .destructive) {
                             Task { await model.deleteAnnotation(id: annotation.id) }
@@ -150,6 +197,14 @@ struct HighlightsList: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Spacer()
+                    if highlights.contains(where: { $0.type == "highlight" && $0.text?.isEmpty == false }) {
+                        Button("Quote Card") {
+                            model.markQuoteCardsSeen()
+                            model.offerQuoteCard = false
+                            showQuotePicker = true
+                        }
+                        .buttonStyle(.bordered)
+                    }
                     ShareLink(item: model.highlightsMarkdown, subject: Text("\(model.title) — Highlights")) {
                         Label("Export", systemImage: "square.and.arrow.up")
                             .frame(minHeight: 36)
@@ -161,7 +216,31 @@ struct HighlightsList: View {
                 .background(.bar)
                 .overlay(alignment: .top) { Divider() }
             }
+            .sheet(item: $editingState) { state in
+                AnnotationEditorSheet(model: model, initial: state)
+            }
+            .sheet(isPresented: $showQuotePicker) {
+                QuoteCardPicker(library: model.library, bookId: model.bookId)
+            }
+            .sheet(item: $shareCardPresentation) { presentation in
+                ShareCardPreviewSheet(title: presentation.title, pngData: presentation.pngData)
+            }
         }
+    }
+
+    private func beginEditing(_ annotation: Annotation) {
+        let color = HighlightColor(stored: annotation.color)
+        let note = annotation.note ?? ""
+        editingState = AnnotationEditorState(
+            id: annotation.id,
+            existingId: annotation.id,
+            selection: nil,
+            text: annotation.text ?? "",
+            color: color,
+            note: note,
+            initialColor: color,
+            initialNote: note
+        )
     }
 
     private func row(_ annotation: Annotation) -> some View {

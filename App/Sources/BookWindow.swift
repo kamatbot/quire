@@ -6,7 +6,6 @@ import Foundation
 import ImageIO
 import LibraryCore
 import Observation
-import os
 import Synchronization
 
 /// One page of rows with its own observation, so loading or evicting page N only invalidates the cells reading page N.
@@ -43,7 +42,6 @@ import Synchronization
     @ObservationIgnored private var resetting = false
     /// The new query's total, shown when its page 0 lands so the count and the rows change together.
     @ObservationIgnored private var pendingCount = 0
-    @ObservationIgnored private var queryStart: ContinuousClock.Instant?
 
     init(library: Library, query: BookQuery, recentOnly: Bool = false) {
         self.library = library
@@ -82,17 +80,16 @@ import Synchronization
         // ponytail: searching inside Recently Added searches every book (sorted by date added), because BookQuery has
         // no date filter and LibraryCore's Queries.swift is not ours to edit; add `.addedSince(Date)` to BookQuery.Filter.
         let cap = recentOnly && query.search.isEmpty
-        queryStart = .now
         do {
             var last: WindowSnapshot?
             var newQuery = true
             for try await snap in library.observe({ db in try Library.windowSnapshot(db, query, recentCap: cap) }) {
-                // A commit that changed nothing shown (a sync clearing `dirty`) refreshes nothing.
+                // A commit that changed nothing shown refreshes nothing.
                 if snap != last { last = snap; refresh(count: snap.count, newQuery: newQuery); newQuery = false }
             }
         } catch is CancellationError {
         } catch {
-            Perf.log.error("book window observation failed: \(String(describing: error), privacy: .public)")
+            // The observation ended; the list keeps its last rows.
         }
     }
 
@@ -111,7 +108,7 @@ import Synchronization
         count = n
         shownQuery = query
         hasLoaded = true
-        let keep = Set(lru.suffix(3))
+        let keep = Set(lru.suffix(3)).union([0])
         for (p, s) in slots where s.rows != nil && (p * Self.pageSize >= n || !keep.contains(p)) { s.rows = nil }
         lru.removeAll { slots[$0]?.rows == nil }
         if lru.isEmpty, n > 0 { load(0) }
@@ -142,20 +139,53 @@ import Synchronization
             }
             slot(p).rows = rows
             if !lru.contains(p) { lru.append(p) }
-            while lru.count > Self.maxPages { slots[lru.removeFirst()]?.rows = nil }
-            #if DEBUG
-            if let start = queryStart {
-                queryStart = nil
-                Perf.queryAnswered(query, count: count, ms: Perf.ms(.now - start))
+            // Page 0 is always kept: the pinned list header needs it.
+            while lru.count > Self.maxPages {
+                let index = lru.first == 0 ? 1 : 0
+                slots[lru.remove(at: index)]?.rows = nil
             }
-            #endif
         }
+    }
+}
+
+/// Pure CPU downsampled average color helper for cover tinting without keeping a GPU `CIContext` alive.
+enum CoverTintMath {
+    private static let srgb = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+
+    static func averageRGB(of image: CGImage) -> (red: Double, green: Double, blue: Double)? {
+        let side = 16
+        let bytesPerRow = side * 4
+        var pixels = [UInt8](repeating: 0, count: side * bytesPerRow)
+        guard let ctx = CGContext(
+            data: &pixels,
+            width: side,
+            height: side,
+            bitsPerComponent: 8,
+            bytesPerRow: bytesPerRow,
+            space: srgb,
+            bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+        ) else { return nil }
+        ctx.interpolationQuality = .low
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: side, height: side))
+        var r = 0, g = 0, b = 0
+        for i in stride(from: 0, to: pixels.count, by: 4) {
+            r += Int(pixels[i])
+            g += Int(pixels[i + 1])
+            b += Int(pixels[i + 2])
+        }
+        let scale = Double(side * side) * 255.0
+        return (Double(r) / scale, Double(g) / scale, Double(b) / scale)
     }
 }
 
 /// Decoded thumbnails, bounded by bytes. Cells cancel by leaving the screen.
 final class CoverCache: Sendable {
-    static let shared = CoverCache(costLimit: 96 << 20) // ≈ 230 grid covers at 267×400
+    // ≈ 230 grid covers at 267×400 on Mac; smaller on iPhone/iPad. Based on RAM, not UIDevice, so `shared`
+    // can be first touched from any thread.
+    static let defaultCostLimit: Int = {
+        return 96 << 20
+    }()
+    static let shared = CoverCache(costLimit: defaultCostLimit)
 
     private nonisolated(unsafe) let cache = NSCache<NSString, CGImage>() // NSCache is thread-safe
     /// Decoding blocks, so it gets its own threads: a screenful of simultaneous decodes on Swift's cooperative pool
@@ -174,14 +204,36 @@ final class CoverCache: Sendable {
     private struct Job { let task: Task<CGImage?, Never>; let cancel: Cancel; var waiters: Int }
     private struct State { var jobs: [String: Job] = [:]; var missing: [String: ContinuousClock.Instant] = [:] }
     private let state = Mutex(State())
-    // ponytail: a missing file is not retried for 30 s (covers arrive later through sync); retry on a sync-finished signal.
+    // A missing file is not re-decoded for 30 s unless it has since appeared .
     private static let missingFor = Duration.seconds(30)
 
     init(costLimit: Int) { cache.totalCostLimit = costLimit }
 
     private static func key(_ url: URL, _ maxPixel: Int?) -> String { maxPixel.map { "\(url.path)@\($0)" } ?? url.path }
 
+    private static func resolveOnDisk(_ url: URL) -> URL? {
+        let fm = FileManager.default
+        if fm.fileExists(atPath: url.path) { return url }
+        if url.pathExtension == "jpg" {
+            let heic = url.deletingPathExtension().appendingPathExtension("heic")
+            if fm.fileExists(atPath: heic.path) { return heic }
+        }
+        return nil
+    }
+
     func cached(_ url: URL, maxPixel: Int? = nil) -> CGImage? { cache.object(forKey: Self.key(url, maxPixel) as NSString) }
+
+    /// Like `image(for:)`, but while the file doesn't exist yet (sync is still downloading it) checks again every few
+    /// seconds until it arrives or the caller is cancelled (its cell left the screen). A file that exists but won't
+    /// decode is not retried.
+    func awaitImage(for url: URL, maxPixel: Int? = nil) async -> CGImage? {
+        while !Task.isCancelled {
+            if let image = await image(for: url, maxPixel: maxPixel) { return image }
+            if Self.resolveOnDisk(url) != nil { return nil }
+            try? await Task.sleep(for: .seconds(3))
+        }
+        return nil
+    }
 
     /// Returns nil if the file is missing/unreadable, or if the calling task was cancelled before its turn to decode.
     /// `maxPixel` decodes straight to a thumbnail with that longest side instead of the full file.
@@ -190,7 +242,7 @@ final class CoverCache: Sendable {
         if let hit = cache.object(forKey: key as NSString) { return hit }
         let joined: (task: Task<CGImage?, Never>, cancel: Cancel)? = state.withLock { st in
             if let at = st.missing[key] {
-                if .now - at < Self.missingFor { return nil }
+                if .now - at < Self.missingFor, Self.resolveOnDisk(url) == nil { return nil }
                 st.missing[key] = nil
             }
             if var job = st.jobs[key] {
@@ -226,7 +278,8 @@ final class CoverCache: Sendable {
 
     private func decode(_ url: URL, _ key: String, _ maxPixel: Int?) -> CGImage? {
         if let hit = cache.object(forKey: key as NSString) { return hit }
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary) else { return nil }
+        guard let onDisk = Self.resolveOnDisk(url),
+              let source = CGImageSourceCreateWithURL(onDisk as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary) else { return nil }
         let image: CGImage?
         if let maxPixel {
             image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
@@ -242,42 +295,4 @@ final class CoverCache: Sendable {
         cache.setObject(image, forKey: key as NSString, cost: image.bytesPerRow * image.height)
         return image
     }
-}
-
-/// DEBUG-only timing log: `log stream --predicate 'subsystem == "app.quire.reader"'`.
-enum Perf {
-    static let log = Logger(subsystem: "app.quire.reader", category: "perf")
-
-    static func ms(_ d: Duration) -> Double {
-        Double(d.components.seconds) * 1000 + Double(d.components.attoseconds) / 1e15
-    }
-
-    #if DEBUG
-    @MainActor static var firstFrameLogged = false
-    @MainActor static var searchTypedAt: ContinuousClock.Instant?
-
-    /// Kernel start time of this process, so launch timing includes dyld and framework loading.
-    static let processStart: Date = {
-        var info = kinfo_proc()
-        var size = MemoryLayout<kinfo_proc>.stride
-        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, getpid()]
-        guard sysctl(&mib, 4, &info, &size, nil, 0) == 0 else { return Date() }
-        let tv = info.kp_proc.p_starttime
-        return Date(timeIntervalSince1970: Double(tv.tv_sec) + Double(tv.tv_usec) / 1e6)
-    }()
-
-    @MainActor static func firstGridFrame() {
-        guard !firstFrameLogged else { return }
-        firstFrameLogged = true
-        let ms = Date().timeIntervalSince(processStart) * 1000
-        log.notice("⏱ launch → first grid frame: \(ms, format: .fixed(precision: 0), privacy: .public) ms")
-    }
-
-    @MainActor static func queryAnswered(_ q: BookQuery, count: Int, ms: Double) {
-        guard !q.search.isEmpty else { return }
-        let typed = searchTypedAt.map { Perf.ms(.now - $0) } ?? -1
-        searchTypedAt = nil
-        log.notice("⏱ search '\(q.search, privacy: .public)': \(count) hits, query → first page \(ms, format: .fixed(precision: 1), privacy: .public) ms, keystroke → first page \(typed, format: .fixed(precision: 1), privacy: .public) ms (incl. 150 ms debounce)")
-    }
-    #endif
 }

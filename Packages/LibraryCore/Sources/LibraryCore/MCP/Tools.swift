@@ -56,7 +56,7 @@ enum Tools {
             clears a field; setting series to null also clears series_index). add_tags / remove_tags change tags. Returns per \
             book the changed fields as `before` and `after`; books that would not change are left out and unknown ids are \
             listed. For bulk edits call it first with dry_run=true, check the result, then repeat with dry_run=false. Changes \
-            show in the app immediately. There is no delete.
+            sync to the user's other devices and show in the app immediately. There is no delete.
             """, schema([
             "ids": strs("Book ids (1 to 500)."),
             "set": schema([
@@ -83,7 +83,7 @@ enum Tools {
                     required: ["collection_id", "book_ids"])),
         tool("set_cover", """
             Set or replace a book's cover image from base64-encoded PNG, JPEG, HEIC, or WebP image bytes (optional data: URL \
-            prefix accepted). Updates thumbnails and refreshes the app immediately.
+            prefix accepted). Updates thumbnails, syncs to other devices, and refreshes the app immediately.
             """, schema([
             "id": str("Book id from search_books."),
             "image_base64": str("Base64-encoded image bytes (PNG, JPEG, HEIC, or WebP; optional data:image/...;base64, prefix)."),

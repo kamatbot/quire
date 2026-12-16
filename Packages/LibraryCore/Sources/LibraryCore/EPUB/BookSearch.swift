@@ -36,31 +36,30 @@ public enum BookSearch {
         for start in stride(from: 0, to: chapters.count, by: batch) {
             if Task.isCancelled { return [] } // the caller discards a cancelled search
             let end = min(start + batch, chapters.count)
-            let found = Mutex([[Hit]](repeating: [], count: end - start))
+            let found = Mutex([[Range<String.Index>]](repeating: [], count: end - start))
+            let remaining = limit - hits.count
             DispatchQueue.concurrentPerform(iterations: end - start) { k in
-                let h = search(q, chapter: chapters[start + k], spineIndex: start + k, limit: limit)
-                found.withLock { $0[k] = h }
+                let text = chapters[start + k]
+                var matches: [Range<String.Index>] = []
+                var cursor = text.startIndex
+                while cursor < text.endIndex, matches.count < remaining,
+                      let range = text.range(of: q, options: [.caseInsensitive, .diacriticInsensitive], range: cursor..<text.endIndex),
+                      !range.isEmpty {
+                    matches.append(range)
+                    cursor = range.upperBound
+                }
+                found.withLock { $0[k] = matches }
             }
-            for h in found.withLock({ $0 }) {
-                hits += h.prefix(limit - hits.count)
-                if hits.count >= limit { return hits }
+            // Common words can fill the entire result list in one chapter. Only format the
+            // snippets that survive the global limit, keeping the original chapter offsets.
+            for (k, ranges) in found.withLock({ $0 }).enumerated() {
+                if Task.isCancelled { return [] }
+                for (occurrence, range) in ranges.enumerated() {
+                    let (snippet, matchRange) = makeSnippet(in: chapters[start + k], match: range)
+                    hits.append(Hit(spineIndex: start + k, occurrence: occurrence, snippet: snippet, matchRange: matchRange))
+                    if hits.count == limit { return hits }
+                }
             }
-        }
-        return hits
-    }
-
-    private static func search(_ q: String, chapter text: String, spineIndex: Int, limit: Int) -> [Hit] {
-        var hits: [Hit] = []
-        var occurrence = 0
-        var cursor = text.startIndex
-        while cursor < text.endIndex,
-              let range = text.range(of: q, options: [.caseInsensitive, .diacriticInsensitive], range: cursor..<text.endIndex) {
-            guard !range.isEmpty else { break }
-            let (snippet, matchRange) = makeSnippet(in: text, match: range)
-            hits.append(Hit(spineIndex: spineIndex, occurrence: occurrence, snippet: snippet, matchRange: matchRange))
-            if hits.count >= limit { break }
-            occurrence += 1
-            cursor = range.upperBound
         }
         return hits
     }

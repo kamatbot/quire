@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 The Quire authors
 
+import Combine
 import CoreTransferable
 import LibraryCore
+import ReaderKit
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -49,14 +51,25 @@ struct LibraryView: View {
     @AppStorage("showInspector") private var showInspector = false
     @State private var selectedIndex: Int?
     @State private var selectedID: String?
+    @State private var featuredReadingSelection = ReadingFeatureSelection()
     @State private var detailsSheet: OpenBook?
     @State private var pendingOpen: String?
     @State private var deleting: BookSummary?
     @State private var collectionMenu = CollectionMenuState()
     @State private var newCollectionBookId: String?
+    @State private var showHistoryImport = false
+    @State private var showQuotePicker = false
+    @State private var showMonthlyRecap = false
+    @State private var trailerBook: BookSummary?
+    @State private var showRescueSheet = false
+    @State private var showAskLibrarySheet = false
+    @State private var showGardenSheet = false
+    @State private var pendingSheetAction: (() -> Void)?
     @State private var inProgress: [BookSummary] = []
     @State private var seriesCards: [SeriesCard] = []
-    @State private var importer = Importer()
+    @Environment(Importer.self) private var importer
+    @State private var guideID: String?
+    @State private var explainCalibre = false
     @State private var showImporter = false
     @State private var showCalibreImporter = false
     @State private var shape = GridShape(width: 800) // only changes when the column count or the wide flag does, not per pixel
@@ -80,8 +93,23 @@ struct LibraryView: View {
                                                  recentOnly: scope.recentOnly))
     }
 
-    var body: some View {
+    private var monitoredShelf: some View {
         shelf
+            .task(id: guideCandidate?.id) {
+                guard let id = guideCandidate?.id,
+                      let url = Bundle.main.url(forResource: "Quire-Readers-Guide", withExtension: "epub"),
+                      (try? await library.matchesFile(url, bookID: id)) == true, !Task.isCancelled else { return }
+                guideID = id
+            }
+            .confirmationDialog("Import Calibre library", isPresented: $explainCalibre, titleVisibility: .visible) {
+                Button("Choose folder…") { showCalibreImporter = true }
+            } message: {
+                Text("Choose the folder containing metadata.db. Quire copies EPUBs and PDFs into your library and leaves the originals in place.")
+            }
+    }
+
+    private var libraryContent: some View {
+        monitoredShelf
             .modifier(ColumnTitle(title: scope.title,
                                   subtitle: window.hasLoaded ? "\(window.count.formatted()) \(window.count == 1 ? "book" : "books")" : "",
                                   root: root))
@@ -93,16 +121,15 @@ struct LibraryView: View {
                 guard old.filter != new.filter || old.recentOnly != new.recentOnly else { return } // a rename
                 search = ""
                 select(nil)
+                featuredReadingSelection.reset()
                 window.recentOnly = new.recentOnly
                 window.query = BookQuery(filter: new.filter, sort: new.recentOnly ? .dateAdded : sort.sort,
                                          reversed: !new.recentOnly && sortReversed)
             }
             .task(id: search) {
                 guard search != window.query.search else { return }
-                #if DEBUG
-                Perf.searchTypedAt = .now
-                #endif
-                try? await Task.sleep(for: .milliseconds(150))
+                // Keep the longer delay for broad single-character prefixes. Clear immediately.
+                if !search.isEmpty { try? await Task.sleep(for: .milliseconds(search.count == 1 ? 150 : 65)) }
                 if !Task.isCancelled { window.query.search = search }
             }
             .onChange(of: sort) { applySort() }
@@ -112,25 +139,32 @@ struct LibraryView: View {
                 let q = BookQuery(filter: .status(.reading), sort: .recentlyRead)
                 do { for try await rows in library.observe({ try q.fetch($0, limit: 5) }) where rows != inProgress { inProgress = rows } } catch {}
             }
+            .task(id: FeaturedObserveID(on: showReadingFeature, id: featuredReadingSelection.selectedID)) {
+                guard showReadingFeature, let id = featuredReadingSelection.selectedID else { return }
+                do {
+                    for try await summary in library.observe({ db in try Library.summary(db, id: id) }) {
+                        if Task.isCancelled { break }
+                        featuredReadingSelection.sync(summary: summary, for: id)
+                    }
+                } catch {}
+            }
             .task(id: SeriesTaskID(query: window.query, on: mode == .series)) {
                 guard mode == .series else { return }
                 let q = window.query
                 do { for try await cards in library.observe({ try q.seriesCards($0) }) where cards != seriesCards { seriesCards = cards } } catch {}
             }
-            #if DEBUG
-            .task {
-                // `-debugSearch <text>`: types a search a second after launch so its timing shows up in the perf log.
-                guard scope.filter == .all, !scope.recentOnly, let text = UserDefaults.standard.string(forKey: "debugSearch") else { return }
-                try? await Task.sleep(for: .seconds(1))
-                search = text
-            }
-            #endif
+    }
+
+    var body: some View {
+        libraryContent
             .fileImporter(isPresented: $showImporter, allowedContentTypes: [.epub, .pdf, .mobi, .azw3, .cbz], allowsMultipleSelection: true) { result in
                 if case .success(let urls) = result { importer.run(urls, into: library) }
+                if case .failure(let error) = result { importer.failed(error) }
             }
             .background {
                 Color.clear.fileImporter(isPresented: $showCalibreImporter, allowedContentTypes: [.folder]) { result in
                     if case .success(let url) = result { importer.runCalibre(url, into: library) }
+                    if case .failure(let error) = result { importer.failed(error) }
                 }
             }
             .focusedSceneValue(\.importCalibre) { showCalibreImporter = true }
@@ -144,10 +178,37 @@ struct LibraryView: View {
                     ImportStatusBar(importer: importer)
                 }
             }
-            .task {
-                do { for try await m in library.observeCollectionMenu() { collectionMenu = m } } catch {}
-            }
+            .task { do { for try await m in library.observeCollectionMenu() { collectionMenu = m } } catch {} }
             .modifier(NewCollectionForBookAlert(library: library, bookId: $newCollectionBookId))
+            .sheet(isPresented: $showQuotePicker) { QuoteCardPicker(library: library) }
+            .sheet(isPresented: $showMonthlyRecap) {
+                let calendar = Calendar(identifier: .gregorian)
+                let now = Date.now
+                ReadingWrappedSheet(library: library,
+                    initialPeriod: .month(year: calendar.component(.year, from: now), month: calendar.component(.month, from: now)))
+            }
+            .sheet(item: $trailerBook) { book in
+                BookTrailerStudioView(library: library, bookId: book.id, title: book.title)
+            }
+            .sheet(isPresented: $showHistoryImport) {
+                ReadingHistoryImportSheet(library: library)
+            }
+            .sheet(isPresented: $showRescueSheet, onDismiss: runPendingSheetAction) {
+                RescueBooksView(
+                    library: library,
+                    openBook: { id in pendingSheetAction = { open(id) } },
+                    catchUp: { book in pendingSheetAction = { catchUp(book) } }
+                )
+            }
+            .sheet(isPresented: $showAskLibrarySheet, onDismiss: runPendingSheetAction) {
+                AskLibraryView(library: library) { id in
+                    pendingSheetAction = { open(id) }
+                    showAskLibrarySheet = false
+                }
+            }
+            .sheet(isPresented: $showGardenSheet) {
+                GardenView(library: library)
+            }
             .confirmationDialog("Delete “\(deleting?.title ?? "")”?", isPresented: Binding(
                 get: { deleting != nil }, set: { if !$0 { deleting = nil } }), titleVisibility: .visible) {
                 Button("Delete", role: .destructive) {
@@ -170,7 +231,7 @@ struct LibraryView: View {
     @ViewBuilder private var shelf: some View {
         content.overlay(alignment: .trailing) {
             ZStack {
-                if showInspector {
+                if showInspector && !firstImport {
                     drawer.transition(reduceMotion ? .opacity : .move(edge: .trailing).combined(with: .opacity))
                 }
             }
@@ -195,7 +256,7 @@ struct LibraryView: View {
         .overlay(alignment: .topLeading) {
             Button { showInspector = false } label: {
                 Image(systemName: "xmark").font(.system(size: 12, weight: .semibold)).foregroundStyle(Nocturne.textSecondary)
-                    .frame(width: 28, height: 28).background(.white.opacity(0.08), in: .circle)
+                    .frame(width: 28, height: 28).background(Nocturne.wash.opacity(0.08), in: .circle)
             }
             .buttonStyle(.plain).help("Close").padding(10)
         }
@@ -214,6 +275,16 @@ struct LibraryView: View {
 
     @State private var showSkeleton = false
 
+    private var allBooks: Bool {
+        scope.filter == .all && !scope.recentOnly && search.isEmpty && window.query.search.isEmpty &&
+            window.shownQuery == window.query && window.query.filter == .all
+    }
+
+    private var guideCandidate: BookSummary? { allBooks && window.count == 1 ? window[0] : nil }
+    private var firstImport: Bool {
+        allBooks && (window.count == 0 || (guideID != nil && guideCandidate?.id == guideID))
+    }
+
     @ViewBuilder private var content: some View {
         if !window.hasLoaded {
             // Placeholders only for a slow load; a normal one goes straight to covers.
@@ -222,12 +293,35 @@ struct LibraryView: View {
         } else if window.count == 0, window.shownQuery != window.query {
             // Leaving an empty list: its message would show under the next list's title until that one loads.
             Color.clear.frame(maxWidth: .infinity, maxHeight: .infinity)
-        } else if window.count == 0 {
-            emptyState
-                // An empty state sizes to its text; without this the Mac window (and its rail overlay) shrank to fit it.
+        } else if firstImport {
+            FirstImport(guide: guideCandidate, chooseFiles: { showImporter = true },
+                        chooseFolder: { explainCalibre = true }, importHistory: { showHistoryImport = true },
+                        open: open)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if window.count == 0 {
+            if isReadingScope && search.isEmpty {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 16) {
+                        dailyPageSection(showLeadCard: true)
+                        emptyState
+                            .frame(maxWidth: .infinity, minHeight: 280)
+                    }
+                    .padding(pad)
+                }
+            } else {
+                emptyState
+                    // An empty state sizes to its text; without this the Mac window (and its rail overlay) shrank to fit it.
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
         } else if mode == .list {
-            list.id(scope) // another list starts at the top
+            VStack(spacing: 0) {
+                if isReadingScope && search.isEmpty {
+                    dailyPageSection(showLeadCard: true)
+                        .padding(.horizontal, pad)
+                        .padding(.top, 12)
+                }
+                list.id(scope)
+            }
         } else if mode == .series {
             seriesView.id(scope)
         } else {
@@ -238,14 +332,6 @@ struct LibraryView: View {
     @ViewBuilder private var emptyState: some View {
         if !search.isEmpty {
             ContentUnavailableView.search(text: search)
-        } else if scope.filter == .all, !scope.recentOnly {
-            ContentUnavailableView {
-                Label("No books yet", systemImage: "books.vertical")
-            } description: {
-                Text("Import EPUB, PDF, MOBI, AZW3 or CBZ files, or drop them here.")
-            } actions: {
-                Button("Import books") { showImporter = true }.buttonStyle(.borderedProminent)
-            }
         } else {
             emptyFiltered
         }
@@ -303,8 +389,10 @@ struct LibraryView: View {
         return viewMode
     }
 
-    private var spotlightScope: Bool { (scope.filter == .all && !scope.recentOnly) || scope.filter == .status(.reading) }
+    private var isReadingScope: Bool { scope.filter == .status(.reading) }
+    private var spotlightScope: Bool { (scope.filter == .all && !scope.recentOnly) || isReadingScope }
     private var showSpotlight: Bool { spotlightScope && !inProgress.isEmpty && search.isEmpty }
+    private var showReadingFeature: Bool { isReadingScope && !compactPill && showSpotlight }
     private var compact: Bool { sizeClass == .compact }
     /// Folded phone: the Continue Reading pill replaces the spotlight, on the four lists the filter chips switch between.
     private var compactPill: Bool {
@@ -316,8 +404,19 @@ struct LibraryView: View {
         }
     }
 
+    private var activeFeaturedBook: BookSummary? {
+        featuredReadingSelection.selectedBook ?? inProgress.first
+    }
+
     @ViewBuilder private var spotlight: some View {
-        if compactPill {
+        if isReadingScope && search.isEmpty {
+            if showReadingFeature, let featured = activeFeaturedBook {
+                ReadingFeatureSection(book: featured, library: library, open: open, catchUp: catchUp)
+                dailyPageSection(showLeadCard: false)
+            } else {
+                dailyPageSection(showLeadCard: true)
+            }
+        } else if compactPill {
             if let book = inProgress.first, search.isEmpty { ContinuePill(book: book, library: library, open: open) }
         } else if showSpotlight {
             ReadingNowSection(books: inProgress, count: window.count, wide: shape.wide, library: library,
@@ -325,8 +424,22 @@ struct LibraryView: View {
         }
     }
 
+    private func dailyPageSection(showLeadCard: Bool) -> some View {
+        DailyPageSection(
+            library: library,
+            fallbackCurrentBook: activeFeaturedBook,
+            showLeadCard: showLeadCard,
+            open: open,
+            catchUp: catchUp,
+            openRescue: { showRescueSheet = true },
+            openAskLibrary: { showAskLibrarySheet = true },
+            openGarden: { showGardenSheet = true }
+        )
+    }
+
     private struct SeriesTaskID: Hashable { var query: BookQuery; var on: Bool }
     private struct WindowTaskID: Hashable { var query: BookQuery; var recentOnly: Bool }
+    private struct FeaturedObserveID: Hashable { var on: Bool; var id: String? }
 
     /// One query change per header click, even though a click sets both `sort` and `sortReversed`.
     private func applySort() {
@@ -391,27 +504,55 @@ struct LibraryView: View {
             .onKeyPress(.upArrow) { move(-columns, proxy) }
             .onKeyPress(.downArrow) { move(columns, proxy) }
             .onKeyPress("/") { searchFocused = true; return .handled }
+            .onKeyPress(keys: [KeyEquivalent("r")], phases: .down) { press in
+                guard showReadingFeature, !searchFocused,
+                      press.modifiers.subtracting(.shift).isEmpty,
+                      let featured = activeFeaturedBook else { return .ignored }
+                catchUp(featured)
+                return .handled
+            }
             .onKeyPress(.return) {
+                if showReadingFeature {
+                    if let book = activeFeaturedBook {
+                        activateReadingBook(book, announce: true)
+                        return .handled
+                    }
+                    return .ignored
+                }
                 guard let id = selectedID else { return .ignored }
                 open(id)
                 return .handled
             }
+            .onKeyPress(.delete) {
+                guard let book = selectedIndex.flatMap({ window[$0] }) else { return .ignored }
+                deleting = book
+                return .handled
+            }
+            .onAppear { gridFocused = true } // hardware-keyboard arrows/Return/Delete work without a Tab first
             .onDeleteCommand { deleting = selectedIndex.flatMap { window[$0] } }
         }
     }
 
     private func cell(_ i: Int) -> some View {
-        let selected = selectedIndex == i
-        return BookSlot(window: window, index: i) { book in
-            CoverCell(book: book, library: library, selected: selected, lift: !reduceMotion)
-                #if DEBUG
-                .onChange(of: book != nil, initial: true) { if book != nil { Perf.firstGridFrame() } }
-                #endif
-                .onTapGesture(count: 2) { if let book { open(book.id) } }
-                .simultaneousGesture(TapGesture().onEnded { select(i); gridFocused = true; showInspector = true }) // click: details
-                .accessibilityAction { if let book { open(book.id) } }
-                .contextMenu { if let book { menu(book, index: i) } }
-        }
+        GridCellView(
+            window: window,
+            library: library,
+            index: i,
+            selected: selectedIndex == i && !showReadingFeature,
+            featuredID: showReadingFeature ? activeFeaturedBook?.id : nil,
+            lift: !reduceMotion,
+            openBook: { open($0) },
+            onSelect: { select(i) },
+            onFocusInspector: {
+                gridFocused = true
+                showInspector = true
+            },
+            onActivateReading: showReadingFeature ? { book in
+                gridFocused = true
+                activateReadingBook(book, announce: true)
+            } : nil,
+            menuBuilder: { book in AnyView(menu(book, index: i)) }
+        )
         .id(i)
     }
 
@@ -433,11 +574,23 @@ struct LibraryView: View {
         selectedID = i.flatMap { window[$0]?.id }
     }
 
+    private func activateReadingBook(_ book: BookSummary, announce: Bool) {
+        let changed = featuredReadingSelection.selectedID != book.id
+        featuredReadingSelection.select(book)
+        if announce, changed {
+            let pct = (book.progress ?? 0).formatted(.percent.precision(.fractionLength(0)))
+            AccessibilityNotification.Announcement("Now featured: \(book.title), \(pct) read").post()
+        }
+    }
+
     private func move(_ delta: Int, _ proxy: ScrollViewProxy) -> KeyPress.Result {
         guard window.count > 0 else { return .ignored }
         let i = min(max((selectedIndex ?? -delta) + delta, 0), window.count - 1)
         window.prefetch(i)
         select(i)
+        if showReadingFeature, let book = window[i] {
+            activateReadingBook(book, announce: true)
+        }
         proxy.scrollTo(i)
         return .handled
     }
@@ -456,13 +609,15 @@ struct LibraryView: View {
 
     // MARK: - Toolbar
 
-    // Every library control sits in the top toolbar, next to search.
+    // Mac and iPad: every library control in the top toolbar, next to search (the user wants them there: a bottom
+    // bar on iPad sat over the books and was hard to see).
     @ToolbarContentBuilder private var toolbar: some ToolbarContent {
         // The segmented picker draws its own capsule: no shared glass behind it (it showed as a capsule in a capsule).
         ToolbarItem { viewPicker.fixedSize() }.sharedBackgroundVisibility(.hidden)
         ToolbarSpacer(.fixed)
         ToolbarItem { sortMenu }
         ToolbarItem { importButton }
+        ToolbarItem { shareMenu }
         ToolbarItem {
             Button("Details", systemImage: "info.circle") { showInspector.toggle() }
                 .keyboardShortcut("i").help("Show book details (⌘I)")
@@ -494,9 +649,30 @@ struct LibraryView: View {
         Menu("Import", systemImage: "plus") {
             Button("Import Books…", systemImage: "doc.badge.plus") { showImporter = true }
                 .keyboardShortcut("o")
-            Button("Import calibre Library…", systemImage: "folder.badge.plus") { showCalibreImporter = true }
+            Button("Import Calibre Library…", systemImage: "folder.badge.plus") { explainCalibre = true }
+            Button("Import Reading History…", systemImage: "clock.arrow.circlepath") { showHistoryImport = true }
         }
-        .help("Import books or a calibre library")
+        .disabled(importer.running)
+        .help("Import books, a Calibre library, or reading history")
+    }
+
+    private var shareMenu: some View {
+        Menu("Share", systemImage: "square.and.arrow.up") {
+            Button("Make a Quote Card…", systemImage: "text.quote") { showQuotePicker = true }
+            Button("This Month’s Recap…", systemImage: "calendar") { showMonthlyRecap = true }
+            if let book = (showReadingFeature ? activeFeaturedBook : selectedIndex.flatMap { window[$0] }) ?? inProgress.first {
+                Section(book.title) {
+                    Button("Make a Book Trailer…", systemImage: "film") { trailerBook = book }
+                }
+            }
+        }
+        .help("Share a Quote Card or reading recap")
+    }
+
+    private func runPendingSheetAction() {
+        let action = pendingSheetAction
+        pendingSheetAction = nil
+        action?()
     }
 }
 
@@ -507,6 +683,48 @@ private struct GridShape: Equatable {
     init(width: CGFloat) {
         columns = max(1, Int((width - 56 + 28) / (160 + 28))) // 28pt padding and spacing, 160pt minimum cover
         wide = width >= 760
+    }
+}
+
+private struct GridCellView: View {
+    let window: BookWindow
+    let library: Library
+    let index: Int
+    let selected: Bool
+    var featuredID: String? = nil
+    let lift: Bool
+    let openBook: (String) -> Void
+    let onSelect: () -> Void
+    let onFocusInspector: () -> Void
+    var onActivateReading: ((BookSummary) -> Void)? = nil
+    let menuBuilder: (BookSummary) -> AnyView
+
+    var body: some View {
+        BookSlot(window: window, index: index) { book in
+            let isCellSelected = selected || (featuredID != nil && book?.id == featuredID)
+            let cell = CoverCell(book: book, library: library, selected: isCellSelected, lift: lift)
+
+            if let onActivateReading {
+                cell
+                    // A click features the book above; a double click opens it, as in every other Mac view.
+                    .onTapGesture(count: 2) { if let book { openBook(book.id) } }
+                    .simultaneousGesture(TapGesture().onEnded {
+                        onSelect()
+                        if let book { onActivateReading(book) }
+                    })
+                    .accessibilityAction {
+                        onSelect()
+                        if let book { onActivateReading(book) }
+                    }
+                    .contextMenu { if let book { menuBuilder(book) } }
+            } else {
+                cell
+                    .onTapGesture(count: 2) { if let book { openBook(book.id) } }
+                    .simultaneousGesture(TapGesture().onEnded { onSelect(); onFocusInspector() })
+                    .accessibilityAction { if let book { openBook(book.id) } }
+                    .contextMenu { if let book { menuBuilder(book) } }
+            }
+        }
     }
 }
 
@@ -541,7 +759,7 @@ struct CoverCell: View {
                 .shadow(color: .black.opacity(0.45), radius: 4, y: 3)
                 .overlay {
                     RoundedRectangle(cornerRadius: 6)
-                        .strokeBorder(selected ? Nocturne.gold : Color.white.opacity(0.09), lineWidth: selected ? 2 : 1)
+                        .strokeBorder(selected ? Nocturne.gold : Nocturne.wash.opacity(0.09), lineWidth: selected ? 2 : 1)
                 }
                 .overlay(alignment: .topTrailing) {
                     if (book?.progress ?? 0) >= 1 {
@@ -566,13 +784,16 @@ struct CoverCell: View {
 
     /// Same height in every cell: a progress hairline with its percent, or a quiet Unread / Finished label.
     private var status: some View {
-        HStack(spacing: 8) {
-            if let p = book?.progress, p > 0, p < 1 {
-                Capsule().fill(.white.opacity(0.12)).frame(height: 2)
+        let p = book?.progress
+        let inProgress = (p ?? 0) > 0 && (p ?? 0) < 1
+        return HStack(spacing: 8) {
+            if let p, inProgress {
+                Capsule().fill(Nocturne.wash.opacity(0.12)).frame(height: 2)
                     .overlay(alignment: .leading) { Capsule().fill(Nocturne.gold).scaleEffect(x: p, anchor: .leading) }
+                    .frame(minWidth: 22).layoutPriority(-1)
                 Text(p.formatted(.percent.precision(.fractionLength(0)))).monospacedDigit()
             } else {
-                Text(book == nil ? " " : (book?.progress ?? 0) >= 1 ? "Finished" : "Unread")
+                Text(book == nil ? " " : (p ?? 0) >= 1 ? "Finished" : "Unread")
             }
         }
         .font(.system(size: 11)).foregroundStyle(Nocturne.textTertiary).frame(height: 14)
@@ -614,7 +835,7 @@ struct CoverImage: View {
             .clipShape(.rect(cornerRadius: 6)) // the shadow is CoverCell's; other callers sit flat
             .task(id: url) {
                 guard let url, CoverCache.shared.cached(url, maxPixel: maxPixel) == nil else { return }
-                if let image = await CoverCache.shared.image(for: url, maxPixel: maxPixel), !Task.isCancelled { loaded = (url, image) }
+                if let image = await CoverCache.shared.awaitImage(for: url, maxPixel: maxPixel), !Task.isCancelled { loaded = (url, image) }
             }
     }
 }
@@ -673,113 +894,4 @@ struct DroppedBook: Transferable {
 
 extension FocusedValues {
     @Entry var importCalibre: (@MainActor () -> Void)?
-}
-
-@MainActor @Observable final class Importer {
-    var total = 0
-    var done = 0
-    var imported = 0
-    var duplicates = 0
-    var failures: [String] = []
-    var isCalibre = false
-    var running = false
-    var visible = false
-
-    func run(_ urls: [URL], into library: Library, removeAfter: Bool = false) {
-        guard !urls.isEmpty else { return }
-        if !running { (total, done, imported, duplicates, failures, isCalibre) = (0, 0, 0, 0, [], false) }
-        total += urls.count
-        running = true
-        visible = true
-        // .utility keeps decoding/encoding from competing with the grid and search (which run at .userInitiated).
-        Task(priority: .utility) {
-            let results = await library.importFiles(urls) { @MainActor i in
-                self.done += 1 // the file is read: its security-scoped access is released, a temporary copy can go
-                if removeAfter { try? FileManager.default.removeItem(at: urls[i].deletingLastPathComponent()) }
-            }
-            for (url, r) in zip(urls, results) {
-                switch r {
-                case .imported: imported += 1
-                case .duplicate: duplicates += 1
-                case .failed(let reason): failures.append("\(url.lastPathComponent): \(reason)")
-                }
-            }
-            if done == total { running = false }
-        }
-    }
-
-    func runCalibre(_ folder: URL, into library: Library) {
-        guard !running else { return }
-        (total, done, imported, duplicates, failures, isCalibre) = (0, 0, 0, 0, [], true)
-        running = true
-        visible = true
-        Task(priority: .utility) {
-            let scoped = folder.startAccessingSecurityScopedResource()
-            defer {
-                if scoped { folder.stopAccessingSecurityScopedResource() }
-                running = false
-            }
-            do {
-                let report = try await library.importCalibreLibrary(at: folder) { @MainActor done, total in
-                    self.done = done
-                    self.total = total
-                }
-                imported = report.imported
-                duplicates = report.duplicates
-                failures = report.skipped.map { "\($0.title): \($0.reason)" }
-                done = total
-            } catch {
-                failures.append(error.localizedDescription)
-            }
-        }
-    }
-}
-
-struct ImportStatusBar: View {
-    let importer: Importer
-    @State private var showFailures = false
-
-    var body: some View {
-        if importer.visible {
-            HStack(spacing: 12) {
-                if importer.running {
-                    if importer.total > 0 {
-                        ProgressView(value: Double(importer.done), total: Double(max(importer.total, 1))).frame(width: 120)
-                        Text("Importing \(importer.done) of \(importer.total)…")
-                    } else {
-                        ProgressView().controlSize(.small)
-                        Text("Reading library…")
-                    }
-                } else {
-                    Image(systemName: importer.failures.isEmpty ? "checkmark.circle" : "exclamationmark.triangle")
-                    Text(summary)
-                    if !importer.failures.isEmpty {
-                        Button(importer.isCalibre ? "Show Skipped" : "Show Failures") { showFailures = true }
-                    }
-                }
-                Spacer()
-                if !importer.running {
-                    Button("Dismiss", systemImage: "xmark") { importer.visible = false }.labelStyle(.iconOnly)
-                }
-            }
-            .font(.callout)
-            .padding(.horizontal, 16).padding(.vertical, 10)
-            .background(.bar, in: .capsule)
-            .padding()
-            .alert(importer.isCalibre ? "Some books were skipped" : "Some files were not imported", isPresented: $showFailures) {
-                Button("OK") {}
-            } message: {
-                Text(importer.failures.prefix(20).joined(separator: "\n") + (importer.failures.count > 20 ? "\n…" : ""))
-            }
-        }
-    }
-
-    private var summary: String {
-        var parts = ["Imported \(importer.imported)"]
-        if importer.duplicates > 0 { parts.append("\(importer.duplicates) already in library") }
-        if !importer.failures.isEmpty {
-            parts.append("\(importer.failures.count) \(importer.isCalibre ? "skipped" : "failed")")
-        }
-        return parts.joined(separator: " · ")
-    }
 }

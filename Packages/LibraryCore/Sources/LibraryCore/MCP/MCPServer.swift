@@ -5,7 +5,7 @@ import Foundation
 import GRDB
 
 /// Model Context Protocol server core: JSON-RPC 2.0 in, JSON-RPC 2.0 out, no transport. `MCPHTTP` carries it over HTTP.
-/// Tools read and write through the same `Library` APIs the UI uses, so the open window updates live.
+/// Tools read and write through the same `Library` APIs the UI uses, so edits sync and the open window updates live.
 public final class MCPServer: Sendable {
     let library: Library
     static let supported = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]

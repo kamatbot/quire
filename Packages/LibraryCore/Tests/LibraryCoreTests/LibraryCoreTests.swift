@@ -230,6 +230,65 @@ import ZIPFoundation
         guard case .failed = await library.importFiles([junk])[0] else { Issue.record("junk imported"); return }
     }
 
+    /// A book synced from another device has its row but no file; opening that same file here must store it.
+    @Test func importingACloudOnlyBooksFileStoresIt() async throws {
+        let dir = Fixtures.tempDir()
+        let library = try Library(root: dir.appending(path: "Lib"))
+        let src = dir.appending(path: "book.epub")
+        try Fixtures.zip(Fixtures.epub3(), to: src)
+        guard case .imported(let id) = await library.importFiles([src]).first else { Issue.record("import failed"); return }
+        try FileManager.default.removeItem(at: try #require(try await library.fileURL(of: id)))
+        try await library.pool.write { db in try db.execute(sql: "DELETE FROM bookManifest") } // synced rows have none
+        #expect(try await library.isDownloaded(id) == false)
+
+        #expect(await library.importFiles([src]) == [.duplicate(bookId: id)])
+        #expect(try await library.isDownloaded(id))
+        #expect(try await library.manifest(of: id)?.spine.isEmpty == false)
+        #expect(try await library.books(BookQuery()).count == 1)
+        // File present, manifest gone (stored by build 25): the reader's lookup rebuilds it.
+        try await library.pool.write { db in try db.execute(sql: "DELETE FROM bookManifest") }
+        #expect(try await library.manifest(of: id)?.spine.isEmpty == false)
+    }
+
+    @Test func protectedEPUBIsSkippedButObfuscatedFontsAreAllowed() async throws {
+        let dir = Fixtures.tempDir()
+        let library = try Library(root: dir.appending(path: "Lib"))
+        let locked = dir.appending(path: "locked.epub")
+        let readable = dir.appending(path: "readable.epub")
+        func book(_ algorithm: String) -> [(String, Data)] {
+            let xml = "<encryption><EncryptionMethod Algorithm=\"\(algorithm)\"/></encryption>"
+            return Fixtures.epub3() + [("META-INF/encryption.xml", Data(xml.utf8))]
+        }
+        try Fixtures.zip(book("http://www.w3.org/2001/04/xmlenc#aes128-cbc"), to: locked)
+        try Fixtures.zip(book("http://www.idpf.org/2008/embedding"), to: readable)
+        let results = await library.importFiles([locked, readable])
+        #expect(results[0] == .failed(reason: ImportError.drm.description))
+        guard case .imported = results[1] else { Issue.record("readable EPUB was skipped"); return }
+    }
+
+    @Test func incompleteCopiesAreRepairedWithoutLosingPosition() async throws {
+        let dir = Fixtures.tempDir()
+        let library = try Library(root: dir.appending(path: "Lib"))
+        let source = dir.appending(path: "source.epub")
+        try Fixtures.zip(Fixtures.epub3(), to: source)
+        guard case .imported(let id) = await library.importFiles([source]).first else { Issue.record("import failed"); return }
+        try await library.setReadingState(id, locator: "chapter-4", progress: 0.4)
+        let copy = try #require(try await library.fileURL(of: id))
+        #expect(try await library.matchesFile(source, bookID: id))
+        #expect(try await library.localBookIDs([id, "unknown", id]) == [id])
+        try Data([1, 2]).write(to: copy)
+        #expect(try await !library.matchesFile(copy, bookID: id))
+        #expect(try await library.localBookIDs([id]).isEmpty)
+        #expect(try await !library.isDownloaded(id))
+        #expect(await library.importFiles([source]) == [.duplicate(bookId: id)])
+        #expect(try await library.isDownloaded(id))
+        #expect(try Data(contentsOf: copy) == Data(contentsOf: source))
+        #expect(try await library.readingLocator(of: id) == "chapter-4")
+        #expect(try await library.summary(id: id)?.progress == 0.4)
+        try await library.deleteBook(id)
+        #expect(try await library.localBookIDs([id]).isEmpty)
+    }
+
     @Test func writesJPEGThumbnailsAndFindsLegacyHEIC() async throws {
         let dir = Fixtures.tempDir()
         let library = try Library(root: dir.appending(path: "Lib"))
@@ -249,16 +308,17 @@ import ZIPFoundation
             #expect(try Data(contentsOf: file).prefix(2) == Data([0xFF, 0xD8])) // JPEG magic
         }
 
-        // A library imported before the switch has only .heic: coverURL points at it; a .jpg wins once present.
+        // coverURL stays pure .jpg path construction (zero filesystem stat calls); existingCoverURL resolves legacy .heic.
         let old = String(repeating: "ab", count: 32)
         let legacy = library.coverURL(sha: old, size: .grid).deletingPathExtension().appendingPathExtension("heic")
         try fm.createDirectory(at: legacy.deletingLastPathComponent(), withIntermediateDirectories: true)
         try Data("x".utf8).write(to: legacy)
-        #expect(library.coverURL(sha: old, size: .grid) == legacy)
-        #expect(library.coverURL(sha: old, size: .detail).pathExtension == "jpg") // nothing there: the new name
+        #expect(library.coverURL(sha: old, size: .grid).pathExtension == "jpg")
+        #expect(library.existingCoverURL(sha: old, size: .grid) == legacy)
+        #expect(library.existingCoverURL(sha: old, size: .detail).pathExtension == "jpg") // nothing there: the new name
         let jpg = legacy.deletingPathExtension().appendingPathExtension("jpg")
         try Data("y".utf8).write(to: jpg)
-        #expect(library.coverURL(sha: old, size: .grid) == jpg)
+        #expect(library.existingCoverURL(sha: old, size: .grid) == jpg)
     }
 
     @Test func xmlSubtreeTextKeepsDocumentOrder() throws {
@@ -266,6 +326,65 @@ import ZIPFoundation
         #expect(root.allText == "x1 2 3yz")
         #expect(root.first("c")?.allText == "2")
         #expect(root.first("b")?.allText == "1 2 3")
+    }
+
+    // MARK: 3. Performance at scale
+
+    @Test func performanceAtScale() async throws {
+        let library = try Library(root: Fixtures.tempDir())
+        let n = 20_000
+        let seedStart = ContinuousClock.now
+        try await library.pool.write { db in
+            var rng = SplitMix(seed: 42)
+            for i in 0..<n {
+                let m = Synthetic.book(i, &rng)
+                _ = try Library.insertBook(db, metadata: m, format: i % 10 == 0 ? .pdf : .epub,
+                                           fileSHA: String(format: "%064x", i), fileSize: 1000, coverSHA: nil, manifest: nil,
+                                           addedAt: Date(timeIntervalSince1970: 1_600_000_000 + Double(i * 60)),
+                                           hlc: library.clock.now())
+            }
+            // ~1% of books started or finished, so Up Next has series to work through.
+            try db.execute(sql: """
+                INSERT INTO readingState (bookId, locator, progress, updatedAt, hlc)
+                SELECT id, '', CASE WHEN rowid % 3 = 0 THEN 1 ELSE 0.5 END, rowid, 'x' FROM book WHERE rowid % 97 = 0
+                """)
+        }
+        print("⏱ seeded \(n) books in \(ms(ContinuousClock.now - seedStart)) ms")
+
+        let author = try await library.pool.read { db in
+            try String.fetchOne(db, sql: "SELECT a.name FROM author a JOIN bookAuthor ba ON ba.authorId = a.id GROUP BY a.id ORDER BY count(*) DESC LIMIT 1")!
+        }
+
+        func time(_ label: String, limit: Double, _ body: () async throws -> Int) async throws {
+            let cold = ContinuousClock.now
+            var rows = try await body()
+            let coldMs = ms(ContinuousClock.now - cold)
+            var samples: [Double] = []
+            for _ in 0..<9 {
+                let t = ContinuousClock.now
+                rows = try await body()
+                samples.append(ms(ContinuousClock.now - t))
+            }
+            let median = samples.sorted()[samples.count / 2]
+            print("⏱ \(label): \(rows) rows, cold \(fmt(coldMs)) ms, median \(fmt(median)) ms (limit \(Int(limit)) ms)")
+            #expect(median < limit, "\(label) median \(median) ms")
+        }
+
+        try await time("first 200 by title", limit: 15) { try await library.books(BookQuery(sort: .title), offset: 0, limit: 200).count }
+        try await time("200 at offset 15000 by title", limit: 25) { try await library.books(BookQuery(sort: .title), offset: 15_000, limit: 200).count }
+        try await time("FTS prefix 'dra'", limit: 25) { try await library.books(BookQuery(search: "dra"), limit: 200).count }
+        try await time("filter author '\(author)'", limit: 10) { try await library.books(BookQuery(filter: .author(author)), limit: 200).count }
+        // Informational (not in the acceptance list):
+        try await time("first 200 by author", limit: 50) { try await library.books(BookQuery(sort: .author), limit: 200).count }
+        try await time("200 at offset 15000 by date added", limit: 50) { try await library.books(BookQuery(sort: .dateAdded), offset: 15_000, limit: 200).count }
+        try await time("filter tag 'Fantasy'", limit: 50) { try await library.books(BookQuery(filter: .tag("Fantasy")), limit: 200).count }
+        try await time("filter up next", limit: 25) { try await library.books(BookQuery(filter: .upNext), limit: 200).count }
+        try await time("sidebar counts (with up next)", limit: 50) { try await library.pool.read { try Library.sidebarCounts($0).upNext } }
+        try await time("count(all)", limit: 50) { try await library.pool.read { try BookQuery().count($0) } }
+        try await time("FTS 'dra' count", limit: 50) { try await library.pool.read { try BookQuery(search: "dra").count($0) } }
+
+        let hits = try await library.books(BookQuery(search: "dra"), limit: 5)
+        #expect(!hits.isEmpty)
     }
 
     // MARK: 4. Bulk import
@@ -279,8 +398,11 @@ import ZIPFoundation
             // Same cover bytes for all → exercises the shared-thumbnail path; titles differ so every file hash differs.
             try Fixtures.zip(Fixtures.epub3(title: "Bulk Book \(i)", cover: i % 3 == 0 ? Fixtures.png(seed: i) : cover), to: url)
         }
+        let start = ContinuousClock.now
         let results = await library.importFiles(urls)
+        let elapsed = ms(ContinuousClock.now - start)
         let imported = results.filter { if case .imported = $0 { true } else { false } }.count
+        print("⏱ bulk import: \(imported)/300 in \(fmt(elapsed)) ms → \(fmt(300 / (elapsed / 1000))) books/s")
         #expect(imported == 300)
         #expect(try await library.pool.read { try BookQuery().count($0) } == 300)
     }
@@ -678,6 +800,7 @@ import ZIPFoundation
             try db.execute(sql: "UPDATE book SET dirty = 0; DELETE FROM meta WHERE key = 'seriesBackfill'")
         }
         var library = try Library(root: root)
+        await library.runDeferredStartupMaintenance()
 
         func snapshot() async throws -> [String] {
             try await library.pool.read { db in
@@ -700,9 +823,11 @@ import ZIPFoundation
         try await library.pool.write { try $0.execute(sql: "UPDATE book SET dirty = 0") }
         let settled = try await snapshot()
         library = try Library(root: root)
+        await library.runDeferredStartupMaintenance()
         #expect(try await snapshot() == settled)
         try await library.pool.write { try $0.execute(sql: "DELETE FROM meta WHERE key = 'seriesBackfill'") }
         library = try Library(root: root) // the pass itself finds nothing left to do
+        await library.runDeferredStartupMaintenance()
         #expect(try await snapshot() == settled)
     }
 
@@ -951,6 +1076,9 @@ import ZIPFoundation
         let hlcsBefore = try await library.pool.read { try String.fetchAll($0, sql: "SELECT hlc FROM book ORDER BY id") }
         let again = try await library.importCalibreLibrary(at: calRoot)
         #expect(again.imported == 0 && again.duplicates == 2 && again.skipped.count == 3)
+        #expect(Set(report.importedIDs) == Set(all.map(\.id)))
+        #expect(report.duplicateIDs.isEmpty && again.importedIDs.isEmpty)
+        #expect(again.duplicateIDs == report.importedIDs)
         let after = try await library.pool.read { (try Int.fetchOne($0, sql: "SELECT count(*) FROM book WHERE dirty = 1"),
                                                    try String.fetchAll($0, sql: "SELECT hlc FROM book ORDER BY id")) }
         #expect(after.0 == 0 && after.1 == hlcsBefore)
@@ -1082,6 +1210,12 @@ import ZIPFoundation
 }
 
 // MARK: - Helpers
+
+private func ms(_ d: Duration) -> Double {
+    Double(d.components.seconds) * 1000 + Double(d.components.attoseconds) / 1e15
+}
+
+private func fmt(_ v: Double) -> String { String(format: "%.2f", v) }
 
 private struct SplitMix: RandomNumberGenerator {
     var state: UInt64

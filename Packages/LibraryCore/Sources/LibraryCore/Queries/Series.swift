@@ -125,8 +125,8 @@ extension Library {
 
     /// One-time pass over books imported before series parsing existed: fills series parsed from titles and merges
     /// spellings of one series into the most used one. Writes go through `touchBook`, so they reindex and sync.
-    // ponytail: runs once inside Library.init (app launch, main thread) over every book; fine for 20k titles, move it to
-    // a background task if a much larger library ever makes first launch after the update noticeably slow.
+    // ponytail: runs once from Library.runDeferredStartupMaintenance (off the main thread) over every book; fine for
+    // 20k titles, batch the writes if a much larger library ever makes that one-time pass slow.
     func backfillSeries() throws {
         guard try pool.read({ try String.fetchOne($0, sql: "SELECT value FROM meta WHERE key = 'seriesBackfill'") }) == nil else { return }
         try pool.write { db in

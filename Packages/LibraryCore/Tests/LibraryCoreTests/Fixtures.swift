@@ -161,3 +161,5 @@ enum Fixtures {
         ]
     }
 }
+
+struct TestFailure: Error, CustomStringConvertible { let description: String }

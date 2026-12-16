@@ -81,7 +81,7 @@ struct AgentsScreen: View {
                 hero
                 section("Connect an agent", nil) { connect }
                 section("Just ask", "Plain words in, organised library out. A few things to try:") { examples }
-                section("What agents can do", "Tools for searching and editing. Every change is made in your library on this Mac.") { capabilities }
+                section("What agents can do", "Tools for searching and editing. Every change is made on your Mac and syncs to your other devices.") { capabilities }
                 section("Safe by design", nil) { safety }
             }
             .padding(.horizontal, 48).padding(.vertical, 40)
@@ -185,7 +185,7 @@ struct AgentsScreen: View {
                 }
                 .padding(16)
                 .frame(maxWidth: .infinity, minHeight: 150, alignment: .topLeading)
-                .background(Color.white.opacity(0.035), in: .rect(cornerRadius: 14, style: .continuous))
+                .background(Nocturne.wash.opacity(0.035), in: .rect(cornerRadius: 14, style: .continuous))
                 .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Nocturne.glassBorder, lineWidth: 1))
                 .textSelection(.enabled)
             }
@@ -198,7 +198,7 @@ struct AgentsScreen: View {
         ("square.and.pencil", "Edit up to 500 at once", "Titles, authors, series and numbers, publishers, languages, dates, ISBNs, descriptions and tags."),
         ("rectangle.stack", "Organise", "Create collections and add or remove books. Tags are created as they’re used."),
         ("photo.on.rectangle", "Set covers", "Replace or add a cover from any image the agent finds or makes."),
-        ("bolt", "Live in the app", "Edits show up in the Quire window straight away, just like your own changes."),
+        ("arrow.triangle.2.circlepath", "Sync everywhere", "Edits show up in Quire straight away and sync to your iPad like your own changes."),
     ]
 
     private var capabilities: some View {
@@ -252,7 +252,7 @@ struct AgentsScreen: View {
                 Button("Turn On") { Task { await access.setEnabled(true) } }.buttonStyle(GoldPillStyle())
             }
             .padding(18)
-            .background(Color.white.opacity(0.035), in: .rect(cornerRadius: 14, style: .continuous))
+            .background(Nocturne.wash.opacity(0.035), in: .rect(cornerRadius: 14, style: .continuous))
             .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Nocturne.glassBorder, lineWidth: 1))
         } else {
             VStack(alignment: .leading, spacing: 14) {
@@ -270,7 +270,7 @@ struct AgentsScreen: View {
                     .buttonStyle(GoldPillStyle())
                 }
                 .padding(16)
-                .background(Color.black.opacity(0.35), in: .rect(cornerRadius: 12, style: .continuous))
+                .background(Color(light: .black.opacity(0.05), dark: .black.opacity(0.35)), in: .rect(cornerRadius: 12, style: .continuous))
                 .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Nocturne.glassBorder, lineWidth: 1))
                 HStack(spacing: 6) {
                     Text("Then ask it something from below. The key is hidden here; Copy includes it.")
@@ -302,12 +302,12 @@ private struct ChatPreview: View {
             bubble("Found 42 unread fantasy books. Here’s the change: 42 books get the tag “TBR 2027”. Go ahead?", user: false)
             bubble("Yes.", user: true)
             tool("update_books", "42 books · add_tags")
-            bubble("Done. All 42 are tagged in Quire now.", user: false)
+            bubble("Done. They’re in Quire now, and on your iPad after the next sync.", user: false)
         }
         .padding(18)
         .background(Nocturne.panel.opacity(0.8), in: .rect(cornerRadius: 18, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(Nocturne.glassBorder, lineWidth: 1))
-        .shadow(color: .black.opacity(0.4), radius: 30, y: 14)
+        .shadow(color: Color(light: .black.opacity(0.12), dark: .black.opacity(0.4)), radius: 30, y: 14)
         .accessibilityElement(children: .combine)
         .accessibilityLabel("Example: an agent tags 42 unread fantasy books after you approve a preview.")
     }
@@ -317,7 +317,7 @@ private struct ChatPreview: View {
             .padding(.horizontal, 12).padding(.vertical, 8)
             .background {
                 if user { RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Nocturne.silver) }
-                else { RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.white.opacity(0.07)) }
+                else { RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Nocturne.wash.opacity(0.07)) }
             }
             .fixedSize(horizontal: false, vertical: true)
             .frame(maxWidth: 280, alignment: user ? .trailing : .leading)

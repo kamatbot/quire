@@ -107,6 +107,7 @@ struct CastView: View {
     let typeface: ReaderSettings.Typeface
     @State private var focused: String?
     @State private var addingKey = false
+    @State private var shareCardPNG: Data?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var people: [XRayCard] { companion.lore.filter(Companion.isPerson) }
@@ -139,8 +140,17 @@ struct CastView: View {
         }
         .background { Self.stage.ignoresSafeArea() }
         .overlay(alignment: .top) {
-            Text("The Cast of \(companion.bookTitle)").font(typeface.font(size: 22).weight(.semibold)).foregroundStyle(Self.paper)
-                .lineLimit(1).padding(.horizontal, 80).padding(.top, 22)
+            VStack(spacing: 4) {
+                Text("The Cast of \(companion.bookTitle)").font(typeface.font(size: 22).weight(.semibold)).foregroundStyle(Self.paper)
+                    .lineLimit(1)
+                Text(companion.boundaryLabel)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(Self.paper.opacity(0.8))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 3)
+                    .background(Self.paper.opacity(0.14), in: .capsule)
+            }
+            .padding(.horizontal, 140).padding(.top, 18)
         }
         .overlay(alignment: .topLeading) {
             Button { if focused != nil { focused = nil } else { companion.showingCast = false } } label: {
@@ -150,7 +160,77 @@ struct CastView: View {
             .accessibilityLabel(focused == nil ? "Close cast" : "Back to the cast")
             .padding(16)
         }
+        .overlay(alignment: .topTrailing) {
+            if companion.library != nil && focused == nil {
+                HStack(spacing: 8) {
+                    Button {
+                        companion.openSceneComposer(kind: .scene, title: "\(companion.bookTitle) Cast Scene")
+                    } label: {
+                        Label("Create Scene", systemImage: "wand.and.stars")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .buttonStyle(.glass).buttonBorderShape(.capsule)
+
+                    Button {
+                        companion.showingWorldGallery = true
+                    } label: {
+                        Label("World Gallery", systemImage: "photo.on.rectangle.angled")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .buttonStyle(.glass).buttonBorderShape(.capsule)
+
+                    Button {
+                        companion.showingTrailerStudio = true
+                    } label: {
+                        Image(systemName: "film").frame(width: 28, height: 28)
+                    }
+                    .buttonStyle(.glass).buttonBorderShape(.circle)
+                    .accessibilityLabel("Book Trailer Studio")
+                }
+                .padding(16)
+            }
+        }
+        .overlay(alignment: .bottomTrailing) {
+            if !people.isEmpty && focused == nil {
+                Button {
+                    let entries = people.prefix(6).map { card in
+                        let data = companion.portraits[card.name].flatMap { try? Data(contentsOf: $0) }
+                        return CastShareCard.Entry(id: card.id, name: card.name, role: card.role, imageData: data)
+                    }
+                    shareCardPNG = ShareCardRenderer.renderPNG(CastShareCard(bookTitle: companion.bookTitle, entries: entries))
+                } label: {
+                    Image(systemName: "square.and.arrow.up").frame(width: 32, height: 32)
+                }
+                .buttonStyle(.glass).buttonBorderShape(.circle)
+                .accessibilityLabel("Share cast card")
+                .padding(16)
+            }
+        }
         .safeAreaInset(edge: .bottom) { bottom }
+        .sheet(isPresented: Binding(get: { shareCardPNG != nil }, set: { if !$0 { shareCardPNG = nil } })) {
+            if let shareCardPNG { ShareCardPreviewSheet(title: "Cast Card", pngData: shareCardPNG) }
+        }
+        .sheet(isPresented: Bindable(companion).showingWorldGallery) {
+            if let library = companion.library {
+                BookWorldGalleryView(library: library, bookId: companion.bookId, title: companion.bookTitle)
+            }
+        }
+        .sheet(isPresented: Bindable(companion).showingTrailerStudio) {
+            if let library = companion.library {
+                BookTrailerStudioView(library: library, bookId: companion.bookId, title: companion.bookTitle)
+            }
+        }
+        .sheet(item: Bindable(companion).sceneComposerTarget) { target in
+            if let library = companion.library {
+                SceneComposerSheet(
+                    library: library,
+                    target: target,
+                    clearedAssets: companion.clearedWorldAssets
+                ) { _ in
+                    Task { await companion.refreshClearedWorldAssets() }
+                }
+            }
+        }
         .animation(reduceMotion ? nil : .spring(duration: 0.45, bounce: 0.25), value: focused)
         .preferredColorScheme(.dark)
     }
@@ -206,11 +286,34 @@ struct CastView: View {
             Text(card.summary).font(full ? typeface.companionFont : .system(.subheadline, design: .serif))
                 .lineLimit(full ? nil : 3).lineSpacing(full ? 4 : 1).fixedSize(horizontal: false, vertical: true)
             if full {
-                Button("Ask about \(card.name)", systemImage: "pencil") {
-                    focused = nil; companion.showingCast = false; companion.whoIs(card.name)
+                HStack(spacing: 8) {
+                    Button("Ask about \(card.name)", systemImage: "pencil") {
+                        focused = nil; companion.showingCast = false; companion.whoIs(card.name)
+                    }
+                    .buttonStyle(.glassProminent).buttonBorderShape(.capsule)
+                    .disabled(companion.isWorking)
+                    Button("Preview Passage", systemImage: "book.pages") {
+                        focused = nil
+                        Task { await companion.previewPassage(matching: card.name, label: card.name) }
+                    }
+                    .buttonStyle(.bordered).buttonBorderShape(.capsule)
+                    if companion.library != nil {
+                        Button("Create Scene", systemImage: "wand.and.stars") {
+                            focused = nil
+                            companion.openSceneComposer(
+                                entryKey: SceneComposerService.entryKey(for: card.name),
+                                kind: .portrait,
+                                title: card.name,
+                                summary: "\(card.role). \(card.summary)"
+                            )
+                        }
+                        .buttonStyle(.bordered).buttonBorderShape(.capsule)
+                    }
                 }
-                .buttonStyle(.glassProminent).buttonBorderShape(.capsule).padding(.top, 10)
-                .disabled(companion.isWorking)
+                .padding(.top, 10)
+                Text("Save Passage / Return — previewing holds your reading place.")
+                    .font(.caption2)
+                    .opacity(0.65)
             }
         }
         .foregroundStyle(Self.ink)

@@ -25,8 +25,8 @@ extension ImportError: CustomStringConvertible {
     public var description: String {
         switch self {
         case .drm: "This book is DRM-protected and can’t be imported."
-        case .unsupportedFormat: "unsupportedFormat"
-        case .unreadablePDF: "unreadablePDF"
+        case .unsupportedFormat: "Unsupported format. Choose a DRM-free EPUB, PDF, MOBI, AZW3 or CBZ."
+        case .unreadablePDF: "This PDF could not be read. Try a fresh copy."
         }
     }
 }
@@ -104,7 +104,15 @@ extension Library {
             for await (i, result) in group {
                 enqueue()
                 switch result {
-                case .failure(let error): results[i] = .failed(reason: String(describing: error))
+                case .failure(let error):
+                    let reason: String
+                    switch error {
+                    case let e as ImportError: reason = e.description
+                    case is EPUBError: reason = "This EPUB could not be read. Try a fresh, DRM-free copy."
+                    case CocoaError.fileWriteOutOfSpace: reason = "Free up storage and try again."
+                    default: reason = error.localizedDescription
+                    }
+                    results[i] = .failed(reason: reason)
                 case .success(let p) where p.alreadyInLibrary: knownSHAs[i] = p.sha
                 case .success(let p): pending.append(p)
                 }
@@ -163,10 +171,26 @@ extension Library {
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
         let (sha, size) = try Self.sha256(of: url)
         // Point lookup on the unique fileSHA index: cost is independent of library size (was a full-library scan per call).
-        let known = try pool.read { db in
-            try Bool.fetchOne(db, sql: "SELECT EXISTS(SELECT 1 FROM book WHERE fileSHA = ? AND deleted = 0)", arguments: [sha]) ?? false
+        let knownFormat = try pool.read { db in
+            try String.fetchOne(db, sql: "SELECT format FROM book WHERE fileSHA = ? AND deleted = 0", arguments: [sha])
         }
-        if known {
+        if let knownFormat {
+            // A book synced from another device has its row but no file or manifest here: these are its bytes, so keep
+            // them and build the manifest the reader needs.
+            if let format = BookFormat(rawValue: knownFormat) {
+                let dest = bookFileURL(sha: sha, format: format)
+                if !Self.hasCopy(at: dest, size: size) {
+                    try Self.storeImport(url, at: dest, size: size)
+                    NotificationCenter.default.post(name: Self.copiesChanged, object: self)
+                }
+                let missingManifest = try pool.read { db in
+                    try Bool.fetchOne(db, sql: """
+                        SELECT EXISTS (SELECT 1 FROM book b LEFT JOIN bookManifest m ON m.bookId = b.id
+                                       WHERE b.fileSHA = ? AND b.deleted = 0 AND m.bookId IS NULL)
+                        """, arguments: [sha]) ?? false
+                }
+                if missingManifest { try writeManifest(sha: sha, format: format) }
+            }
             return Prepared(index: index, sha: sha, size: size, format: .epub, metadata: BookMetadata(title: ""), alreadyInLibrary: true)
         }
         var format = try Self.sniff(url)
@@ -178,13 +202,6 @@ extension Library {
         }
 
         let dest = bookFileURL(sha: sha, format: format)
-        let fm = FileManager.default
-        if !fm.fileExists(atPath: dest.path) {
-            try fm.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
-            do { try fm.copyItem(at: url, to: dest) } // clonefile on APFS
-            catch where fm.fileExists(atPath: dest.path) {} // a parallel task with the same bytes won
-        }
-
         var metadata: BookMetadata
         var manifest: BookManifest?
         var coverBytes: Data?
@@ -192,22 +209,23 @@ extension Library {
         let hint = hint?(index)
         switch format {
         case .epub:
-            let epub = try EPUB(url: dest)
+            let epub = try EPUB(url: url)
             metadata = epub.metadata
             manifest = epub.manifest
             coverBytes = try? epub.coverData()
         case .mobi, .azw3:
-            let book = try mobi ?? MOBIBook(url: dest)
+            let book = try mobi ?? MOBIBook(url: url)
             metadata = book.metadata
             manifest = book.manifest
             coverBytes = book.coverData()
         case .cbz:
-            let cbz = try CBZ(url: dest)
+            let cbz = try CBZ(url: url)
             metadata = cbz.metadata
             manifest = cbz.manifest
             coverBytes = try? cbz.coverData()
         case .pdf:
-            guard let doc = PDFDocument(url: dest) else { throw ImportError.unreadablePDF }
+            guard let doc = PDFDocument(url: url) else { throw ImportError.unreadablePDF }
+            guard !doc.isLocked else { throw ImportError.drm }
             let attrs = doc.documentAttributes ?? [:]
             let title = (attrs[PDFDocumentAttribute.titleAttribute] as? String).flatMap { $0.isEmpty ? nil : $0 }
             metadata = BookMetadata(title: title ?? url.deletingPathExtension().lastPathComponent)
@@ -216,6 +234,8 @@ extension Library {
             }
             coverImage = doc.page(at: 0).flatMap(Self.renderPage)
         }
+        // Protected and unreadable books never enter the library's file store.
+        try Self.storeImport(url, at: dest, size: size)
         // A PDF's cover is identified by the book's own hash (there are no original cover bytes to hash).
         var coverSHA = coverBytes.flatMap { try? writeThumbnails($0) } ?? coverImage.flatMap { try? writeThumbnails($0, sha: sha) }
         if coverSHA == nil, let cover = hint?.coverURL, let data = Self.boundedCoverData(cover) { // calibre's cover.jpg
@@ -223,6 +243,24 @@ extension Library {
         }
         return Prepared(index: index, sha: sha, size: size, format: format, metadata: metadata,
                         manifest: manifest, coverSHA: coverSHA, hint: hint)
+    }
+
+    /// Stage first so interrupted imports cannot leave a partial book at its final path.
+    private static func storeImport(_ source: URL, at dest: URL, size: Int64) throws {
+        guard !hasCopy(at: dest, size: size) else { return }
+        let fm = FileManager.default
+        let folder = dest.deletingLastPathComponent()
+        try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        let tmp = folder.appending(path: UUID().uuidString)
+        defer { try? fm.removeItem(at: tmp) }
+        try fm.copyItem(at: source, to: tmp)
+        guard hasCopy(at: tmp, size: size) else { throw CocoaError(.fileReadCorruptFile) }
+        if fm.fileExists(atPath: dest.path) {
+            _ = try fm.replaceItemAt(dest, withItemAt: tmp)
+        } else {
+            do { try fm.moveItem(at: tmp, to: dest) }
+            catch where hasCopy(at: dest, size: size) {} // concurrent identical import
+        }
     }
 
     // MARK: - Helpers
@@ -329,7 +367,7 @@ extension Library {
 
     private func writeThumbnails(sha: String, thumbnail: (_ height: Int) -> CGImage?) throws {
         for (size, height) in [(CoverSize.grid, 400), (.detail, 1200)] {
-            let url = coverURL(sha: sha, size: size) // an existing size (JPEG or legacy HEIC) is never rewritten
+            let url = existingCoverURL(sha: sha, size: size) // an existing size (JPEG or legacy HEIC) is never rewritten
             if FileManager.default.fileExists(atPath: url.path) { continue }
             guard let thumb = thumbnail(height) else { throw ImportError.unsupportedFormat }
             let out = NSMutableData()

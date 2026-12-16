@@ -17,7 +17,7 @@ struct ReaderSelection: Decodable, Equatable {
     private enum CodingKeys: String, CodingKey { case text, start, end, context }
 }
 
-/// An item the reader adds to the system's selection menu (the context menu).
+/// An item the reader adds to the system's selection menu (iPad edit menu, Mac context menu).
 struct SelectionAction {
     let title: String
     let systemImage: String
@@ -29,6 +29,8 @@ struct SelectionAction {
 final class ReaderWebView: WKWebView {
     var selectionActions: [SelectionAction] = []
     var fetchSelection: (@MainActor () async -> ReaderSelection?)?
+    /// iPad: the reader shows its own selection sheet, so the system edit menu is removed (see `buildMenu`).
+    var usesSelectionSheet = false
 
     private func run(_ action: SelectionAction) {
         Task { @MainActor in

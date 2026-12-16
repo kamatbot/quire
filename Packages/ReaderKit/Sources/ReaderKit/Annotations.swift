@@ -48,6 +48,11 @@ extension EPUBReaderModel {
     }
 
     func setupAnnotations() {
+        rebuildSelectionActions()
+        Task { [weak self] in await self?.loadAnnotations() }
+    }
+
+    func rebuildSelectionActions() {
         webView.selectionActions = [
             SelectionAction(title: "Highlight", systemImage: "highlighter") { [weak self] sel in
                 Task { await self?.quickHighlight(sel) }
@@ -56,7 +61,6 @@ extension EPUBReaderModel {
                 self?.beginNewNote(sel)
             },
         ]
-        Task { [weak self] in await self?.loadAnnotations() }
     }
 
     func loadAnnotations() async {
@@ -92,6 +96,23 @@ extension EPUBReaderModel {
         )
     }
 
+    var pencilColor: HighlightColor {
+        let all = HighlightColor.allCases
+        return all[(max(0, pencilColorIndex)) % all.count]
+    }
+
+    func cyclePencilColor() {
+        let all = HighlightColor.allCases
+        pencilColorIndex = (pencilColorIndex + 1) % all.count
+        defaults.set(pencilColorIndex, forKey: "ReaderKit.pencilColorIndex")
+        pencilToast = "Pencil: \(pencilColor.name)"
+    }
+
+    func pencilHighlight(_ selection: ReaderSelection) async {
+        await quickHighlight(selection, color: pencilColor)
+        pencilHighlightCount &+= 1
+    }
+
     func openAnnotation(id: String) {
         guard let a = annotations.first(where: { $0.id == id }) else { return }
         let color = HighlightColor(stored: a.color)
@@ -119,8 +140,21 @@ extension EPUBReaderModel {
     }
 
     func jump(to annotation: Annotation) async {
-        guard let loc = annotation.location else { return }
-        await load(loc.spine, .anchor(loc.start, fallback: 0))
+        let label = (annotation.note?.isEmpty == false) ? "Note" : "Highlight"
+        if let loc = annotation.location, manifest.spine.indices.contains(loc.spine) {
+            await performDetourLoad(
+                spine: loc.spine,
+                target: .anchor(loc.start, fallback: 0),
+                source: .annotation,
+                label: label
+            )
+        } else {
+            await triggerBrokenLocatorDetour(
+                querySource: annotation.text ?? annotation.note,
+                source: .annotation,
+                label: label
+            )
+        }
     }
 
     func chapterTitle(forSpine spine: Int) -> String? {

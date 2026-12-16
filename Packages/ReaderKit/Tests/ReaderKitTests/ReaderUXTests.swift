@@ -95,7 +95,7 @@ struct ReaderUXTests {
         ])
         let m = try await Harness(book).open()
         let marked = "return String(document.querySelectorAll('p.quire-dc').length) + ':' + (document.querySelector('p.quire-dc')?.textContent.slice(0, 4) ?? '')"
-        #expect(await js(m, marked) == "0:") // first paragraph after the heading is too short
+        #expect(await js(m, marked) == "1:word") // a short dateline after the heading is skipped; the long paragraph gets the initial
         await m.load(1, .start)
         #expect(await js(m, marked) == "1:word") // the blockquote paragraph is skipped; the next plain one is picked
         await m.load(2, .start)

@@ -23,6 +23,16 @@ can replace at any time.
 
 Works with Claude Code, Antigravity, Gemini CLI, Cursor and any other MCP client that speaks Streamable HTTP.
 
+## What's in it
+
+- **Library**: grid, shelf and list views; series, authors, collections and smart shelves; a watch folder that
+  imports new books as they appear; one-step import of a whole calibre library.
+- **Reader**: bundled reading fonts, paper textures and a page-turn animation; highlights and notes with export;
+  search; Read Aloud; a comic reader for CBZ.
+- **Companion**: catch up on the story so far, ask about a character or a passage, with nothing from past your page.
+  Runs on Apple's on-device model; optional illustrated maps and portraits use your own Gemini key.
+- **Reading life**: daily goal, streaks and stats, a year-in-review "Wrapped", and quote cards to share as images.
+
 ## Speed
 
 Measured against calibre 6.11 on the same Mac (Mac Studio, M1 Max, 32 GB, macOS 27.2), each app using its own

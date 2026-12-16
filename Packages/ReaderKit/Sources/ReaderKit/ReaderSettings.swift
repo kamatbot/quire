@@ -3,7 +3,10 @@
 
 import CoreText
 import Foundation
+import ImageIO
 import SwiftUI
+import Synchronization
+import UniformTypeIdentifiers
 
 /// Global reading settings, persisted as JSON in UserDefaults and applied live through reader.js.
 struct ReaderSettings: Codable, Equatable {
@@ -13,10 +16,13 @@ struct ReaderSettings: Codable, Equatable {
         var name: String { rawValue.capitalized }
     }
 
-    /// Page surface. Every paper but `smooth` is a photographed, seamless texture (`Papers/<rawValue>.jpg`, served to
-    /// the page as `quire://paper/<rawValue>.jpg`) that brings its own colour and ink, replacing the theme's.
+    /// Page surface. Every paper but `smooth` is a photographed, seamless texture (`Papers/<scan>.jpg`) that brings its
+    /// own colour and ink, replacing the theme's. The page gets it as `quire://paper/<rawValue>.jpg`: the raw scan for
+    /// the original papers, a finished tile (scan filtered and blended onto the paper's ground) for the edition papers.
     enum Paper: String, Codable, CaseIterable, Identifiable {
         case smooth, cotton, washi, laid, vellum, stone, felt, linen, suede, obsidian
+        // Edition papers: listed after the originals so the picker's existing order doesn't move.
+        case oatLaid, seaGlass, petal, indigo, silverleaf, juniper
         var id: Self { self }
         var name: String {
             switch self {
@@ -30,6 +36,12 @@ struct ReaderSettings: Codable, Equatable {
             case .linen: "Midnight Linen"
             case .suede: "Espresso Suede"
             case .obsidian: "Obsidian"
+            case .oatLaid: "Oat Laid"
+            case .seaGlass: "Sea Glass"
+            case .petal: "Petal"
+            case .indigo: "Indigo"
+            case .silverleaf: "Silverleaf"
+            case .juniper: "Juniper"
             }
         }
         var blurb: String {
@@ -44,6 +56,24 @@ struct ReaderSettings: Codable, Equatable {
             case .linen: "Deep navy linen weave."
             case .suede: "Dark brown archival suede."
             case .obsidian: "Near-black fine grain."
+            case .oatLaid: "Warm oat laid paper, ribbed."
+            case .seaGlass: "Pale sea-green washi fibres."
+            case .petal: "Blush cotton."
+            case .indigo: "Deep indigo linen weave."
+            case .silverleaf: "Cool silver-blue matte stone."
+            case .juniper: "Deep green suede."
+            }
+        }
+        /// File stem of the scan in `Papers/`.
+        var scan: String {
+            switch self {
+            case .oatLaid: "laid"
+            case .seaGlass: "washi"
+            case .petal: "cotton"
+            case .indigo: "linen"
+            case .silverleaf: "stone"
+            case .juniper: "suede"
+            default: rawValue
             }
         }
         /// The texture's own colours: its average colour as background, ink with WCAG AAA (7:1) against every part
@@ -60,9 +90,122 @@ struct ReaderSettings: Codable, Equatable {
             case .linen: ("#1C2127", "#DCE3EE")
             case .suede: ("#362C24", "#EADFD1")
             case .obsidian: ("#161617", "#DEDAD2")
+            case .oatLaid: ("#F5E7C9", "#302017")
+            case .seaGlass: ("#DFEBDE", "#112D2A")
+            case .petal: ("#FAE0D7", "#382127")
+            case .indigo: ("#172642", "#EAE7D9")
+            case .silverleaf: ("#E3E9ED", "#162333")
+            case .juniper: ("#162F29", "#F1E9D4")
             }
             return c.map { Palette(background: $0.0, foreground: $0.1, link: $0.1) }
         }
+        /// The engraved motif on a decorated chapter's plate (reader.js draws it).
+        var ornament: String {
+            switch self {
+            case .oatLaid, .laid, .vellum, .smooth: "compass"
+            case .seaGlass, .silverleaf, .washi, .stone, .linen: "sun"
+            case .petal, .cotton: "rose"
+            case .indigo, .obsidian: "moon"
+            case .juniper, .felt, .suede: "sprig"
+            }
+        }
+
+        /// Display ink (chapter labels), at least 4.5:1 against the paper. Nil for `smooth`: the theme's text colour.
+        var rubric: String? {
+            switch self {
+            case .smooth: nil
+            case .cotton, .washi, .laid: "#674728"
+            case .vellum: "#6E4121"
+            case .stone: "#374962"
+            case .felt: "#E8CDB1"
+            case .linen: "#BFCFE9"
+            case .suede: "#EACBAA"
+            case .obsidian: "#DCC8AB"
+            case .oatLaid: "#7C3920"
+            case .seaGlass: "#164E45"
+            case .petal: "#783742"
+            case .indigo: "#EEBF7F"
+            case .silverleaf: "#284F71"
+            case .juniper: "#E2C48A"
+            }
+        }
+
+        enum Filter { case gray, brightness(Double), contrast(Double) }
+        // ponytail: Juniper's depth is .23 (recipe: .47): no ink reaches 7:1 against its brightest fibres at .47. Ink and rubric stay as designed.
+        /// How an edition paper's finished tile is made from its scan: filters in order, blended (multiply, or screen)
+        /// onto the ground at `depth`. Nil for the originals, which are served as scanned.
+        var recipe: (screen: Bool, depth: Double, filters: [Filter])? {
+            switch self {
+            case .oatLaid: (false, 0.72, [.brightness(0.812), .contrast(1.85)])
+            case .seaGlass: (false, 0.7, [.gray, .brightness(0.80), .contrast(2)])
+            case .petal: (false, 0.72, [.gray, .brightness(0.73), .contrast(2.4)])
+            case .indigo: (true, 0.59, [.gray, .contrast(1.2)])
+            case .silverleaf: (false, 0.62, [.gray, .brightness(0.86), .contrast(1.55)])
+            case .juniper: (true, 0.23, [.gray, .contrast(1.32)])
+            default: nil
+            }
+        }
+    }
+
+    /// How a chapter's short title label is set; `plain` leaves the publisher's heading alone.
+    enum ChapterStyle: String, Codable, CaseIterable, Identifiable {
+        case plain, italic, roman, calligraphy
+        var id: Self { self }
+        var name: String { self == .calligraphy ? "Script" : rawValue.capitalized }
+    }
+
+    /// A paper, typeface, chapter style and drop cap chosen together. Not stored: `ReaderSettings.edition` is derived.
+    enum Edition: String, CaseIterable, Identifiable {
+        case firstFolio, tidepool, rosewater, blueHour, daybreak, evergreen
+        var id: Self { self }
+        var name: String {
+            switch self {
+            case .firstFolio: "First Folio"
+            case .tidepool: "Tidepool"
+            case .rosewater: "Rosewater"
+            case .blueHour: "Blue Hour"
+            case .daybreak: "Daybreak"
+            case .evergreen: "Evergreen"
+            }
+        }
+        var blurb: String {
+            switch self {
+            case .firstFolio: "A warm ribbed sheet, oxblood ink and a calligraphic chapter title."
+            case .tidepool: "Sea-green fibres, teal ink and a loose italic chapter line."
+            case .rosewater: "Blush cotton and a fine-nib chapter title."
+            case .blueHour: "An indigo weave, moonlit type and gold capitals."
+            case .daybreak: "Cool matte paper, open letterforms and a quiet chapter opening."
+            case .evergreen: "Deep green suede, bone ink and brass capitals."
+            }
+        }
+        var paper: Paper {
+            switch self {
+            case .firstFolio: .oatLaid
+            case .tidepool: .seaGlass
+            case .rosewater: .petal
+            case .blueHour: .indigo
+            case .daybreak: .silverleaf
+            case .evergreen: .juniper
+            }
+        }
+        var typeface: Typeface {
+            switch self {
+            case .firstFolio, .evergreen: .ebGaramond
+            case .tidepool: .literata
+            case .rosewater: .newsreader
+            case .blueHour: .sourceSerif
+            case .daybreak: .atkinson
+            }
+        }
+        var chapterStyle: ChapterStyle {
+            switch self {
+            case .firstFolio, .rosewater: .calligraphy
+            case .tidepool: .italic
+            case .blueHour, .evergreen: .roman
+            case .daybreak: .plain
+            }
+        }
+        var dropCap: Bool { self != .daybreak }
     }
 
     /// Resolved colours of a theme (`#RRGGBB`, validated).
@@ -139,7 +282,7 @@ struct ReaderSettings: Codable, Equatable {
             default: nil
             }
         }
-        /// CSS font-family; nil keeps the publisher's fonts. System ones ship with macOS; bundled ones
+        /// CSS font-family; nil keeps the publisher's fonts. System ones ship with both macOS and iPadOS; bundled ones
         /// use a private family name (reader.js declares it), so a book's own font of the same name never wins.
         var css: String? {
             if let b = bundled { return "'Quire \(b.file)', Georgia, serif" }
@@ -217,9 +360,22 @@ struct ReaderSettings: Codable, Equatable {
     var hyphenate = true
     var pageTurn = PageTurn.curl
     var tapZones = TapZones.rightForward
+    /// iPad only: vertical drag on a paged page changes screen brightness.
+    var brightnessSwipe = true
     static let defaultCustomBackground = "#FBF8F1", defaultCustomText = "#2B2B2B"
     var customBackground = defaultCustomBackground
     var customText = defaultCustomText
+    var chapterStyle = ChapterStyle.plain
+
+    /// Picks an edition's paper, typeface, chapter style and drop cap in one change; size, spacing and the rest stay.
+    mutating func apply(_ e: Edition) {
+        paper = e.paper; typeface = e.typeface; chapterStyle = e.chapterStyle; dropCap = e.dropCap
+    }
+
+    /// The edition whose four values all match, else nil (Custom).
+    var edition: Edition? {
+        Edition.allCases.first { paper == $0.paper && typeface == $0.typeface && chapterStyle == $0.chapterStyle && dropCap == $0.dropCap }
+    }
 
     func palette(_ t: Theme) -> Palette {
         switch t {
@@ -259,10 +415,15 @@ struct ReaderSettings: Codable, Equatable {
     /// Settings object consumed by reader.js (`window.__quireSettings`).
     func scriptJSON(systemDark: Bool, comic: Bool = false) -> String {
         let t = effectivePalette(systemDark: systemDark)
+        let brightness = false
         let obj: [String: Any] = [
-            "paper": effectivePaper(systemDark: systemDark).rawValue, "bg": t.background, "fg": t.foreground, "link": t.link, "tap": tapZones.rawValue,
+            "paper": effectivePaper(systemDark: systemDark).rawValue, "bg": t.background, "fg": t.foreground, "link": t.link, "tap": tapZones.rawValue, "brightness": brightness,
             "font": typeface.css ?? NSNull(), "face": typeface.bundled?.file ?? NSNull(), "size": fontSize, "lineHeight": spacing.lineHeight,
             "justify": justify, "hyphens": hyphenate, "dropCap": dropCap && typeface != .publisher, "dark": t.isDark,
+            // The publisher's own face suppresses custom lettering.
+            "chapter": typeface == .publisher ? ChapterStyle.plain.rawValue : chapterStyle.rawValue,
+            "rubric": effectivePaper(systemDark: systemDark).rubric ?? t.foreground,
+            "ornament": effectivePaper(systemDark: systemDark).ornament,
             "indent": indent.indent ?? NSNull(), "paraSpacing": paragraphSpacing.spacing ?? NSNull(),
             "columns": comic ? "1" : ["one": "1", "two": "2", "auto": "auto"][columns.rawValue]!, // comics: one page per screen
             "mode": pageTurn == .scroll ? "scroll" : "paged", "slide": pageTurn == .slide, "curl": pageTurn == .curl,
@@ -320,27 +481,31 @@ extension ReaderSettings {
         hyphenate = v(.hyphenate, hyphenate)
         pageTurn = v(.pageTurn, pageTurn)
         tapZones = v(.tapZones, tapZones)
+        brightnessSwipe = v(.brightnessSwipe, brightnessSwipe)
         customBackground = Self.validHex(v(.customBackground, "")) ?? customBackground
         customText = Self.validHex(v(.customText, "")) ?? customText
+        chapterStyle = v(.chapterStyle, chapterStyle)
     }
 }
 
 /// Registers the bundled fonts with this process once, for SwiftUI. (The page gets them from `quire://font/`: the
 /// web content process can't see fonts registered here.)
-enum BundledFonts {
+public enum BundledFonts {
     nonisolated(unsafe) private static var done = false
-    static func register() {
+    /// The chapter-label script (`Fonts/PinyonScript-Regular.ttf`, family "Pinyon Script"); one weight, no italic.
+    static let script = "PinyonScript-Regular"
+
+    public static func register() {
         guard !done else { return }
         done = true
-        let urls = ReaderSettings.Typeface.allCases.compactMap(\.bundled).flatMap { b in
-            [b.file, b.file + "-Italic"].compactMap { Bundle.module.url(forResource: $0, withExtension: "ttf", subdirectory: "Fonts") }
-        }
+        let urls = (ReaderSettings.Typeface.allCases.compactMap(\.bundled).flatMap { [$0.file, $0.file + "-Italic"] } + [script])
+            .compactMap { Bundle.module.url(forResource: $0, withExtension: "ttf", subdirectory: "Fonts") }
         CTFontManagerRegisterFontURLs(urls as CFArray, .process, true, nil)
     }
 
     /// `Literata.ttf` / `Literata-Italic.ttf` for `quire://font/<name>`, only for the shipped files.
     static func data(named name: String) -> Data? {
-        let stems = ReaderSettings.Typeface.allCases.compactMap(\.bundled?.file).flatMap { [$0, $0 + "-Italic"] }
+        let stems = ReaderSettings.Typeface.allCases.compactMap(\.bundled?.file).flatMap { [$0, $0 + "-Italic"] } + [script]
         guard name.hasSuffix(".ttf"), stems.contains(String(name.dropLast(4))),
               let url = Bundle.module.url(forResource: String(name.dropLast(4)), withExtension: "ttf", subdirectory: "Fonts")
         else { return nil }
@@ -348,16 +513,82 @@ enum BundledFonts {
     }
 }
 
-/// The paper textures for `quire://paper/<name>.jpg` (only the shipped ones) and for the paper swatches.
+/// The paper textures for `quire://paper/<name>.jpg` (only the shipped ones) and for the paper swatches. The original
+/// papers are their scans as shipped; an edition paper is composed from its scan (see `Paper.recipe`) once, then cached.
 enum PaperTextures {
     static func url(_ p: ReaderSettings.Paper) -> URL? {
-        p == .smooth ? nil : Bundle.module.url(forResource: p.rawValue, withExtension: "jpg", subdirectory: "Papers")
+        p == .smooth ? nil : Bundle.module.url(forResource: p.scan, withExtension: "jpg", subdirectory: "Papers")
     }
+
+    private static let cache = Mutex<[ReaderSettings.Paper: Data]>([:])
 
     static func data(named name: String) -> Data? {
         guard name.hasSuffix(".jpg"), let p = ReaderSettings.Paper(rawValue: String(name.dropLast(4))), let u = url(p) else { return nil }
-        return try? Data(contentsOf: u)
+        guard p.recipe != nil else { return try? Data(contentsOf: u) }
+        // ponytail: composed on first use (~tens of ms) on whichever thread asks, under the lock; precompose off-main if a hitch shows.
+        return cache.withLock { c in
+            if let d = c[p] { return d }
+            guard let d = compose(p, scan: u) else { return nil }
+            c[p] = d
+            return d
+        }
     }
+
+    /// RGBA8 sRGB pixels of an image.
+    static func pixels(of data: Data) -> (width: Int, height: Int, rgba: [UInt8])? {
+        guard let src = CGImageSourceCreateWithData(data as CFData, nil), let img = CGImageSourceCreateImageAtIndex(src, 0, nil),
+              let space = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
+        let (w, h) = (img.width, img.height)
+        var rgba = [UInt8](repeating: 255, count: w * h * 4)
+        let ok = rgba.withUnsafeMutableBytes { buf -> Bool in
+            guard let ctx = CGContext(data: buf.baseAddress, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4, space: space,
+                                      bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return false }
+            ctx.draw(img, in: CGRect(x: 0, y: 0, width: w, height: h))
+            return true
+        }
+        return ok ? (w, h, rgba) : nil
+    }
+
+    /// scan → filters in order (CSS filter maths, clamped after each) → blend onto the ground → out = ground + (blend - ground) * depth.
+    private static func compose(_ p: ReaderSettings.Paper, scan: URL) -> Data? {
+        guard let r = p.recipe, let bg = p.palette?.background, let raw = try? Data(contentsOf: scan), var t = pixels(of: raw),
+              let space = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
+        let g = ReaderSettings.Palette.rgb(bg).map { $0 / 255 }
+        // Plain scalars, no per-pixel arrays: a tile is a million pixels.
+        let clamp = { (x: Double) in min(max(x, 0), 1) }
+        let (g0, g1, g2) = (g[0], g[1], g[2])
+        func out(_ g: Double, _ v: Double) -> UInt8 {
+            let b = r.screen ? 1 - (1 - g) * (1 - v) : g * v
+            return UInt8((clamp(g + (b - g) * r.depth) * 255).rounded())
+        }
+        t.rgba.withUnsafeMutableBufferPointer { px in
+            for i in stride(from: 0, to: px.count, by: 4) {
+                var (v0, v1, v2) = (Double(px[i]) / 255, Double(px[i + 1]) / 255, Double(px[i + 2]) / 255)
+                for f in r.filters {
+                    switch f {
+                    case .gray: let l = 0.2126 * v0 + 0.7152 * v1 + 0.0722 * v2; (v0, v1, v2) = (l, l, l)
+                    case .brightness(let k): (v0, v1, v2) = (clamp(v0 * k), clamp(v1 * k), clamp(v2 * k))
+                    case .contrast(let c): (v0, v1, v2) = (clamp((v0 - 0.5) * c + 0.5), clamp((v1 - 0.5) * c + 0.5), clamp((v2 - 0.5) * c + 0.5))
+                    }
+                }
+                (px[i], px[i + 1], px[i + 2]) = (out(g0, v0), out(g1, v1), out(g2, v2))
+            }
+        }
+        let out = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(out, UTType.jpeg.identifier as CFString, 1, nil) else { return nil }
+        let image: CGImage? = t.rgba.withUnsafeMutableBytes { buf in
+            CGContext(data: buf.baseAddress, width: t.width, height: t.height, bitsPerComponent: 8, bytesPerRow: t.width * 4, space: space,
+                      bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)?.makeImage()
+        }
+        guard let image else { return nil }
+        CGImageDestinationAddImage(dest, image, [kCGImageDestinationLossyCompressionQuality: 0.9] as CFDictionary)
+        return CGImageDestinationFinalize(dest) ? out as Data : nil
+    }
+}
+
+/// Reader brightness from a vertical drag: up (negative `dragY`) brightens; the full view height spans the whole range.
+func adjustedBrightness(_ start: Double, dragY: Double, height: Double) -> Double {
+    min(1, max(0.05, start - dragY / max(height, 1)))
 }
 
 extension Color {

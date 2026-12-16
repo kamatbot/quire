@@ -58,6 +58,7 @@ struct EndOfBookView: View {
 
     @State private var book: BookSummary?
     @State private var rating = 0
+    @State private var showTrailer = false
     @State private var note = ""
     @State private var saved = (rating: 0, note: "")
     @State private var loaded = false
@@ -109,7 +110,7 @@ struct EndOfBookView: View {
         VStack(spacing: 10) {
             Spacer(minLength: 0)
             if let sha = book?.coverSHA {
-                AsyncImage(url: library.coverURL(sha: sha, size: .detail)) { $0.resizable().scaledToFit() } placeholder: { Color.clear }
+                AsyncImage(url: library.existingCoverURL(sha: sha, size: .detail)) { $0.resizable().scaledToFit() } placeholder: { Color.clear }
                     .frame(maxHeight: 220)
                     .clipShape(.rect(cornerRadius: 6))
                     .shadow(color: .black.opacity(0.25), radius: 12, y: 6)
@@ -148,13 +149,20 @@ struct EndOfBookView: View {
                     Text("\(note.count)/\(Library.maxNoteLength)").font(.caption2).monospacedDigit().opacity(0.55)
                 }
             }
-            Button {
-                Task { await save(); onDone() }
-            } label: {
-                Text("Done").frame(maxWidth: .infinity).foregroundStyle(.white) // the page's ink colour would win otherwise
+            HStack {
+                Button("Make a Trailer", systemImage: "film") { showTrailer = true }
+                    .buttonStyle(.bordered)
+                Button {
+                    Task { await save(); onDone() }
+                } label: {
+                    Text("Done").frame(maxWidth: .infinity).foregroundStyle(.white)
+                }
+                .buttonStyle(.borderedProminent)
             }
-            .buttonStyle(.borderedProminent)
             .controlSize(.large)
+            .sheet(isPresented: $showTrailer) {
+                BookTrailerStudioView(library: library, bookId: model.bookId, title: model.title)
+            }
         }
         .frame(maxWidth: 480)
         .padding(.bottom, 32)

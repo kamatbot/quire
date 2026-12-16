@@ -4,7 +4,7 @@
 import Foundation
 import GRDB
 
-public enum BookFormat: String, Sendable, Codable, Hashable {
+public enum BookFormat: String, Sendable, Codable, Hashable, CaseIterable {
     case epub, pdf, mobi, azw3, cbz
 }
 
@@ -74,7 +74,8 @@ public final class Library: Sendable {
              try String.fetchOne(db, sql: """
                 SELECT max(h) FROM (SELECT max(hlc) h FROM book UNION ALL SELECT max(hlc) FROM readingState
                 UNION ALL SELECT max(hlc) FROM annotation UNION ALL SELECT max(hlc) FROM collection
-                UNION ALL SELECT max(hlc) FROM review)
+                UNION ALL SELECT max(hlc) FROM review UNION ALL SELECT max(hlc) FROM smartShelf
+                UNION ALL SELECT max(hlc) FROM readingDay)
                 """))
         }
         var deviceId = existingId
@@ -87,22 +88,41 @@ public final class Library: Sendable {
         }
         clock = HLC(deviceId: deviceId!)
         if let maxHLC { clock.receive(maxHLC) } // stay monotonic across launches even if the wall clock went back
-        try backfillSeries()
-        try pool.write { try $0.execute(sql: "PRAGMA optimize") } // cheap; refreshes planner stats when tables changed a lot
+    }
+
+    /// Background startup maintenance kept off `Library.init` so app launch never blocks on full-table scans or analyze.
+    public func runDeferredStartupMaintenance() async {
+        do {
+            try backfillSeries()
+            try await pool.write { try $0.execute(sql: "PRAGMA optimize") }
+        } catch {}
     }
 
     public enum CoverSize: String, Sendable { case grid, detail }
 
+    /// Pure path construction (zero filesystem `stat` calls), safe on the main thread inside cell `body`.
     public func coverURL(sha: String, size: CoverSize) -> URL {
-        let base = root.appending(path: "Covers/\(sha.prefix(2))/\(sha)-\(size.rawValue)")
-        let jpg = base.appendingPathExtension("jpg")
+        root.appending(path: "Covers/\(sha.prefix(2))/\(sha)-\(size.rawValue).jpg")
+    }
+
+    /// Resolves an on-disk cover, falling back to legacy `.heic` thumbnails from older libraries.
+    /// Call off the main thread only (performs filesystem checks).
+    public func existingCoverURL(sha: String, size: CoverSize) -> URL {
+        let jpg = coverURL(sha: sha, size: size)
         // ponytail: thumbnails written before the JPEG switch are still `.heic` (every reader sniffs content, so either opens);
         // no migration, they stay until the cover changes. Drop this fallback once old libraries are gone.
         if !FileManager.default.fileExists(atPath: jpg.path) {
-            let heic = base.appendingPathExtension("heic")
+            let heic = jpg.deletingPathExtension().appendingPathExtension("heic")
             if FileManager.default.fileExists(atPath: heic.path) { return heic }
         }
         return jpg
+    }
+
+    public func coverData(of bookId: String, size: CoverSize = .detail) async -> Data? {
+        guard let sha = try? await pool.read({
+            try String.fetchOne($0, sql: "SELECT coverSHA FROM book WHERE id = ? AND deleted = 0", arguments: [bookId])
+        }) else { return nil }
+        return try? Data(contentsOf: existingCoverURL(sha: sha, size: size))
     }
 
     func bookFileURL(sha: String, format: BookFormat) -> URL {
@@ -311,6 +331,241 @@ public final class Library: Sendable {
             try db.execute(sql: "DROP TABLE book")
             try db.execute(sql: "ALTER TABLE book_new RENAME TO book")
             for index in indexes { try db.execute(sql: index) }
+        }
+        m.registerMigration("v8-smart-shelves") { db in
+            try db.execute(sql: """
+                CREATE TABLE smartShelf (
+                    id TEXT PRIMARY KEY NOT NULL,
+                    name TEXT NOT NULL,
+                    rulesJSON TEXT NOT NULL,
+                    createdAt REAL NOT NULL,
+                    hlc TEXT NOT NULL,
+                    dirty BOOLEAN NOT NULL DEFAULT 1,
+                    deleted BOOLEAN NOT NULL DEFAULT 0
+                );
+                CREATE INDEX smartShelf_dirty ON smartShelf(dirty) WHERE dirty = 1;
+                CREATE INDEX smartShelf_hlc ON smartShelf(hlc);
+                """)
+            // Older builds skipped this kind but still moved the cursor past it: pull everything once more
+            // (re-applying a record is a no-op under last-writer-wins).
+            try db.execute(sql: "DELETE FROM meta WHERE key = 'syncCursor'")
+        }
+        m.registerMigration("v9-reading-days") { db in
+            try db.execute(sql: """
+                CREATE TABLE readingDay (
+                    id TEXT PRIMARY KEY NOT NULL,
+                    day TEXT NOT NULL,
+                    deviceId TEXT NOT NULL,
+                    seconds INTEGER NOT NULL DEFAULT 0,
+                    updatedAt REAL NOT NULL,
+                    hlc TEXT NOT NULL,
+                    dirty BOOLEAN NOT NULL DEFAULT 1,
+                    deleted BOOLEAN NOT NULL DEFAULT 0
+                );
+                CREATE INDEX readingDay_day ON readingDay(day) WHERE deleted = 0;
+                CREATE INDEX readingDay_dirty ON readingDay(dirty) WHERE dirty = 1;
+                CREATE INDEX readingDay_hlc ON readingDay(hlc);
+                """)
+            try db.execute(sql: "DELETE FROM meta WHERE key = 'syncCursor'") // as in v8: re-pull for the new kind
+        }
+        m.registerMigration("v10-clubs") { db in
+            try db.execute(sql: """
+                CREATE TABLE buddyClub (
+                    bookId TEXT PRIMARY KEY NOT NULL REFERENCES book(id) ON DELETE CASCADE,
+                    clubId TEXT NOT NULL,
+                    workKey TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    author TEXT NOT NULL,
+                    inviteCode TEXT NOT NULL,
+                    createdAt REAL NOT NULL
+                );
+                CREATE TABLE buddyMember (
+                    clubId TEXT NOT NULL,
+                    userId TEXT NOT NULL,
+                    displayName TEXT NOT NULL,
+                    progress REAL NOT NULL DEFAULT 0,
+                    chapterLabel TEXT NOT NULL DEFAULT '',
+                    updatedAt REAL NOT NULL,
+                    PRIMARY KEY (clubId, userId)
+                );
+                CREATE TABLE buddyNote (
+                    id TEXT PRIMARY KEY NOT NULL,
+                    clubId TEXT NOT NULL,
+                    userId TEXT NOT NULL,
+                    authorName TEXT NOT NULL,
+                    quote TEXT NOT NULL,
+                    prefix TEXT NOT NULL,
+                    suffix TEXT NOT NULL,
+                    progress REAL NOT NULL,
+                    body TEXT NOT NULL,
+                    spoiler BOOLEAN NOT NULL DEFAULT 0,
+                    createdAt REAL NOT NULL
+                );
+                CREATE INDEX buddyNote_club ON buddyNote(clubId, progress, createdAt DESC);
+                """)
+        }
+        m.registerMigration("v11-bookclubs") { db in
+            try db.execute(sql: """
+                CREATE TABLE bookClub (
+                    clubId TEXT PRIMARY KEY NOT NULL,
+                    json BLOB NOT NULL,
+                    name TEXT NOT NULL,
+                    phase TEXT NOT NULL,
+                    readingWorkKey TEXT,
+                    updatedAt REAL NOT NULL,
+                    muted INTEGER NOT NULL DEFAULT 0,
+                    seenRevealRound INTEGER NOT NULL DEFAULT 0,
+                    editionBookId TEXT,
+                    mode TEXT,
+                    checkpoint REAL
+                );
+                CREATE INDEX bookClub_workKey ON bookClub(readingWorkKey);
+                """)
+        }
+        m.registerMigration("v12-reading-history-and-sessions") { db in
+            try db.execute(sql: """
+                CREATE TABLE readingHistoryBatch (
+                    id TEXT PRIMARY KEY NOT NULL,
+                    source TEXT NOT NULL,
+                    fileName TEXT NOT NULL,
+                    importedAt REAL NOT NULL,
+                    addedCount INTEGER NOT NULL DEFAULT 0,
+                    linkedCount INTEGER NOT NULL DEFAULT 0,
+                    skippedCount INTEGER NOT NULL DEFAULT 0
+                );
+
+                CREATE TABLE readingHistory (
+                    id TEXT PRIMARY KEY NOT NULL,
+                    batchId TEXT NOT NULL REFERENCES readingHistoryBatch(id) ON DELETE CASCADE,
+                    source TEXT NOT NULL,
+                    sourceKey TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    normalizedTitle TEXT NOT NULL,
+                    authors TEXT NOT NULL,
+                    normalizedAuthors TEXT NOT NULL,
+                    isbn TEXT,
+                    workKey TEXT NOT NULL,
+                    localBookId TEXT REFERENCES book(id) ON DELETE SET NULL,
+                    status TEXT NOT NULL CHECK (status IN ('finished', 'reading', 'toRead', 'dnf')),
+                    rating REAL,
+                    ratingScale INTEGER,
+                    completionDate TEXT,
+                    datePrecision TEXT NOT NULL CHECK (datePrecision IN ('day', 'month', 'year', 'none')),
+                    readIndex INTEGER NOT NULL DEFAULT 1,
+                    importedAt REAL NOT NULL,
+                    userEdited BOOLEAN NOT NULL DEFAULT 0
+                );
+                CREATE INDEX readingHistory_batchId ON readingHistory(batchId);
+                CREATE INDEX readingHistory_workKey ON readingHistory(workKey);
+                CREATE INDEX readingHistory_sourceKey ON readingHistory(source, sourceKey, readIndex);
+                CREATE INDEX readingHistory_completionDate ON readingHistory(completionDate);
+                CREATE INDEX readingHistory_localBookId ON readingHistory(localBookId);
+
+                CREATE TABLE readingSession (
+                    id TEXT PRIMARY KEY NOT NULL,
+                    bookId TEXT,
+                    activeSeconds INTEGER NOT NULL,
+                    localDate TEXT NOT NULL,
+                    timeBucket TEXT NOT NULL CHECK (timeBucket IN ('morning', 'afternoon', 'evening', 'lateNight')),
+                    isListening BOOLEAN NOT NULL DEFAULT 0
+                );
+                CREATE INDEX readingSession_localDate ON readingSession(localDate);
+                """)
+        }
+        m.registerMigration("v13-return-visits") { db in
+            try db.execute(sql: """
+                CREATE TABLE dismissedSuggestion (
+                    bookId TEXT PRIMARY KEY NOT NULL REFERENCES book(id) ON DELETE CASCADE,
+                    reason TEXT NOT NULL,
+                    dismissedAt REAL NOT NULL,
+                    untilAt REAL
+                );
+                CREATE TABLE journalResurfacing (
+                    bookId TEXT PRIMARY KEY NOT NULL REFERENCES book(id) ON DELETE CASCADE,
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    updatedAt REAL NOT NULL
+                );
+                CREATE TABLE gardenMilestone (
+                    id TEXT PRIMARY KEY NOT NULL,
+                    kind TEXT NOT NULL CHECK (kind IN ('session', 'chapter', 'finish', 'streak7', 'series')),
+                    bookId TEXT,
+                    seriesName TEXT,
+                    title TEXT NOT NULL,
+                    genre TEXT,
+                    unlockedDay TEXT NOT NULL,
+                    createdAt REAL NOT NULL
+                );
+                CREATE INDEX gardenMilestone_kind_createdAt ON gardenMilestone(kind, createdAt DESC);
+                """)
+        }
+        m.registerMigration("v14-worlds-and-comics") { db in
+            try db.execute(sql: """
+                CREATE TABLE worldAsset (
+                    id TEXT PRIMARY KEY NOT NULL,
+                    bookId TEXT NOT NULL REFERENCES book(id) ON DELETE CASCADE,
+                    editionHash TEXT NOT NULL,
+                    entryKey TEXT NOT NULL,
+                    kind TEXT NOT NULL CHECK (kind IN ('portrait', 'place', 'scene', 'map')),
+                    title TEXT NOT NULL,
+                    sourceLocatorJSON TEXT NOT NULL,
+                    spoilerThreshold REAL NOT NULL,
+                    chapterIndex INTEGER NOT NULL DEFAULT 0,
+                    generationVersion INTEGER NOT NULL DEFAULT 1,
+                    imagePath TEXT NOT NULL,
+                    caption TEXT,
+                    clearedForExport BOOLEAN NOT NULL DEFAULT 1,
+                    isArchived INTEGER NOT NULL DEFAULT 0,
+                    createdAt REAL NOT NULL,
+                    updatedAt REAL NOT NULL
+                );
+                CREATE INDEX worldAsset_book_lookup
+                    ON worldAsset(bookId, kind, entryKey, spoilerThreshold, generationVersion);
+
+                CREATE TABLE worldRelationship (
+                    id TEXT PRIMARY KEY NOT NULL,
+                    bookId TEXT NOT NULL REFERENCES book(id) ON DELETE CASCADE,
+                    fromKey TEXT NOT NULL,
+                    fromName TEXT NOT NULL,
+                    toKey TEXT NOT NULL,
+                    toName TEXT NOT NULL,
+                    relation TEXT NOT NULL,
+                    spoilerThreshold REAL NOT NULL,
+                    chapterIndex INTEGER NOT NULL DEFAULT 0,
+                    createdAt REAL NOT NULL
+                );
+                CREATE INDEX worldRelationship_book
+                    ON worldRelationship(bookId, spoilerThreshold, chapterIndex);
+
+                CREATE TABLE worldEvent (
+                    id TEXT PRIMARY KEY NOT NULL,
+                    bookId TEXT NOT NULL REFERENCES book(id) ON DELETE CASCADE,
+                    title TEXT NOT NULL,
+                    summary TEXT NOT NULL,
+                    placeName TEXT,
+                    characterNamesJSON TEXT NOT NULL DEFAULT '[]',
+                    sourceLocatorJSON TEXT NOT NULL,
+                    spoilerThreshold REAL NOT NULL,
+                    chapterIndex INTEGER NOT NULL DEFAULT 0,
+                    sequenceOrder INTEGER NOT NULL DEFAULT 0,
+                    createdAt REAL NOT NULL
+                );
+                CREATE INDEX worldEvent_book
+                    ON worldEvent(bookId, spoilerThreshold, sequenceOrder);
+
+                CREATE TABLE comicPreference (
+                    bookId TEXT PRIMARY KEY NOT NULL REFERENCES book(id) ON DELETE CASCADE,
+                    direction TEXT NOT NULL CHECK (direction IN ('ltr', 'rtl')) DEFAULT 'ltr',
+                    spreadMode TEXT NOT NULL CHECK (spreadMode IN ('auto', 'single', 'double')) DEFAULT 'auto',
+                    panelFocusEnabled INTEGER NOT NULL DEFAULT 0,
+                    panelIndex INTEGER NOT NULL DEFAULT 0,
+                    zoomScale REAL NOT NULL DEFAULT 1.0,
+                    cropX REAL,
+                    cropY REAL,
+                    cropWidth REAL,
+                    cropHeight REAL,
+                    updatedAt REAL NOT NULL
+                );
+                """)
         }
         return m
     }()

@@ -224,7 +224,7 @@ struct ReaderKitTests {
         #expect(await js(m, onPage) == "true")
     }
 
-    @Test func positionRoundTripAndRelayoutKeepsText() async throws {
+    @Test func positionRoundTripAndReflowKeepsText() async throws {
         let h = try await Harness(Fx.novel())
         var m = try await h.open()
         await m.next(); await m.next(); await m.next()
@@ -452,12 +452,20 @@ struct ReaderKitTests {
         #expect(Color(hex: "#123456").hex == "#123456")
     }
 
-    @Test func swipeTurnsPageAndSuppressesItsClick() async throws {
+    @Test func brightnessMappingAndVerticalDrag() async throws {
+        #expect(adjustedBrightness(0.5, dragY: -100, height: 1000) > 0.5, "up = brighter")
+        #expect(adjustedBrightness(0.5, dragY: 100, height: 1000) < 0.5)
+        #expect(abs(adjustedBrightness(0.5, dragY: -250, height: 1000) - 0.75) < 1e-9)
+        #expect(adjustedBrightness(0.9, dragY: -5000, height: 1000) == 1)
+        #expect(adjustedBrightness(0.1, dragY: 5000, height: 1000) == 0.05)
+        #expect(adjustedBrightness(0.5, dragY: 10, height: 0) == 0.05, "zero height must not produce NaN")
+
         let m = try await Harness(Fx.novel()).open()
-        // Record what the page posts.
+        // The Mac build never enables the gesture, so switch it on in the page, and record what the page posts.
         var slide = m.settings // Curl hands swipes to the app (which the recorder replaces); Slide moves the page itself
         slide.pageTurn = .slide
-        _ = await m.call("Reader.setSettings(JSON.parse(s)); return 'ok'", ["s": slide.scriptJSON(systemDark: false)])
+        _ = await m.call("Reader.setSettings(Object.assign(JSON.parse(s), {brightness: true})); return 'ok'",
+                         ["s": slide.scriptJSON(systemDark: false)])
         let recorder = Recorder()
         let ucc = m.webView.configuration.userContentController
         ucc.removeScriptMessageHandler(forName: "reader", contentWorld: EPUBReaderModel.world)
@@ -472,10 +480,18 @@ struct ReaderKitTests {
             try? await Task.sleep(for: .milliseconds(150)) // messages arrive asynchronously
         }
 
+        await drag([(400, 400), (402, 395), (403, 380), (404, 300), (404, 200)])
+        let up = recorder.messages.filter { $0["type"] as? String == "brightness" }
+        #expect(up.count >= 2, "\(recorder.messages)")
+        #expect(up.allSatisfy { ($0["dy"] as? Double ?? 0) <= 0 }, "drag up must post negative dy: \(up)")
+        #expect(abs(up.compactMap { $0["dy"] as? Double }.reduce(0, +) + 200) < 1, "deltas add up to the drag: \(up)")
+        #expect(!recorder.messages.contains { $0["type"] as? String == "state" }, "vertical drag turned the page")
+
         recorder.messages.removeAll()
         let page = await js(m, "return String(Reader.state().page)")
         await drag([(600, 300), (590, 302), (500, 305), (400, 306)])
         #expect(await js(m, "return String(Reader.state().page)") == String(Int(page)! + 1), "horizontal swipe must still turn the page")
+        #expect(!recorder.messages.contains { $0["type"] as? String == "brightness" }, "\(recorder.messages)")
 
         // The click that ends a swipe does nothing even when it lands on a link; a later tap on the link works.
         recorder.messages.removeAll()
@@ -489,6 +505,17 @@ struct ReaderKitTests {
         _ = await js(m, "document.getElementById('swiped').click(); return 'ok'")
         try? await Task.sleep(for: .milliseconds(150))
         #expect(recorder.messages.contains { $0["type"] as? String == "link" }, "\(recorder.messages)")
+
+        recorder.messages.removeAll()
+        await drag([(400, 300), (403, 305)]) // under the threshold: a tap
+        #expect(!recorder.messages.contains { $0["type"] as? String == "brightness" })
+
+        // Scroll mode: vertical drags scroll, no brightness.
+        _ = await m.call("Reader.setSettings(Object.assign(JSON.parse(s), {brightness: true, mode: 'scroll'})); return 'ok'",
+                         ["s": m.settings.scriptJSON(systemDark: false)])
+        recorder.messages.removeAll()
+        await drag([(400, 400), (400, 300), (400, 200)])
+        #expect(!recorder.messages.contains { $0["type"] as? String == "brightness" })
     }
 
     @Test func positionSaverPersistsAfterDebounceAndFlush() async throws {

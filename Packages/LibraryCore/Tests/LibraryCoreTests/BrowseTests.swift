@@ -175,4 +175,32 @@ extension LibraryCoreTests {
         try await library.setReadingState(id, locator: "y", progress: 0.6) // a page turn
         #expect(try await snap() != before)
     }
+
+    @Test func browseQueriesAt20k() async throws {
+        let library = try Library(root: Fixtures.tempDir())
+        try library.seedSyntheticBooks(20_000)
+        let shelf = try await library.createCollection(named: "Shelf")
+        let ids = try await library.books(BookQuery(), limit: 500).map(\.id)
+        for id in ids { try await library.addBook(id, toCollection: shelf) }
+
+        func time(_ label: String, _ body: @escaping @Sendable (Database) throws -> Int) async throws {
+            _ = try await library.pool.read(body) // warm
+            var samples: [Double] = []
+            var rows = 0
+            for _ in 0..<7 {
+                let t = ContinuousClock.now
+                rows = try await library.pool.read(body)
+                let d = ContinuousClock.now - t
+                samples.append(Double(d.components.attoseconds) / 1e15 + Double(d.components.seconds) * 1000)
+            }
+            let median = samples.sorted()[samples.count / 2]
+            print("⏱ \(label): \(rows), median \(String(format: "%.2f", median)) ms (limit 30 ms)")
+            #expect(median < 30, "\(label) median \(median) ms")
+        }
+        try await time("sidebarCounts") { try Library.sidebarCounts($0).all }
+        try await time("authors") { try Library.authors($0).count }
+        try await time("series") { try Library.series($0).count }
+        try await time("tags") { try Library.tags($0).count }
+        try await time("collections") { try Library.collections($0).first?.count ?? 0 }
+    }
 }

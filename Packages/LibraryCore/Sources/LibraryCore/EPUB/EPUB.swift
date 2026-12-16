@@ -94,6 +94,16 @@ public final class EPUB {
         let zip = try EPUBArchive(url: url)
         self.zip = zip
 
+        // EPUB font obfuscation also uses encryption.xml. Only reject protected content.
+        if zip.uncompressedSize("META-INF/encryption.xml") != nil {
+            if zip.uncompressedSize("META-INF/license.lcpl") != nil || zip.uncompressedSize("META-INF/rights.xml") != nil {
+                throw ImportError.drm
+            }
+            let encryption = try XMLNode.parse(zip.read("META-INF/encryption.xml", cap: Self.maxXMLBytes))
+            if encryption.all("EncryptionMethod").contains(where: { $0["Algorithm"]?.lowercased().contains("xmlenc#aes") == true }) {
+                throw ImportError.drm
+            }
+        }
         let container = try XMLNode.parse(zip.read("META-INF/container.xml", cap: Self.maxXMLBytes))
         guard let opfRef = container.first("rootfile")?["full-path"] else { throw EPUBError.missingOPF }
         let opfPath = try Self.resolve(opfRef, base: "")

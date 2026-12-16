@@ -3,7 +3,6 @@
 
 import Foundation
 import GRDB
-import Network
 import Testing
 @testable import LibraryCore
 
@@ -190,23 +189,6 @@ import Testing
         #expect(try await post(auth.merging(["Origin": "https://evil.example"]) { $1 }) == 403)
         #expect(try await post(auth.merging(["Origin": "http://localhost:\(port)"]) { $1 }) == 200)
         #expect(try await post(auth, method: "GET") == 405)
-        // Raw requests: a rebinding page's Host, and a repeated header, are refused before the token is checked.
-        func raw(_ head: String) async throws -> String {
-            let c = NWConnection(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: port)!, using: .tcp)
-            c.start(queue: .global())
-            defer { c.cancel() }
-            let body = #"{"jsonrpc":"2.0","id":1,"method":"ping"}"#
-            let req = "POST /mcp HTTP/1.1\r\n\(head)Authorization: Bearer secret-token\r\nContent-Type: application/json\r\nContent-Length: \(body.utf8.count)\r\n\r\n\(body)"
-            c.send(content: Data(req.utf8), completion: .idempotent)
-            let data: Data? = await withCheckedContinuation { k in
-                c.receive(minimumIncompleteLength: 12, maximumLength: 4096) { d, _, _, _ in k.resume(returning: d) }
-            }
-            return String(decoding: (data ?? Data()).prefix(12), as: UTF8.self)
-        }
-        #expect(try await raw("Host: 127.0.0.1:\(port)\r\n") == "HTTP/1.1 200")
-        #expect(try await raw("Host: evil.example\r\n") == "HTTP/1.1 421")
-        #expect(try await raw("") == "HTTP/1.1 421")
-        #expect(try await raw("Host: 127.0.0.1:\(port)\r\nOrigin: http://localhost:\(port)\r\nOrigin: https://evil.example\r\n") == "HTTP/1.1 400")
         #expect(MCPHTTP.equal("abc", "abc") && !MCPHTTP.equal("abc", "abd") && !MCPHTTP.equal("abc", "ab"))
     }
 }

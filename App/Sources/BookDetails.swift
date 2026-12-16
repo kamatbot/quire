@@ -5,7 +5,7 @@ import LibraryCore
 import ReaderKit
 import SwiftUI
 
-/// Book details: the inspector column.
+/// Book details: Mac inspector column, iPad sheet sized to its content with the actions at the bottom.
 struct BookDetails: View {
     let library: Library
     let bookId: String
@@ -19,6 +19,8 @@ struct BookDetails: View {
     @State private var applying: MetadataCandidate?
     @State private var errorText: String?
     @State private var editing = false
+    @State private var showingWorldGallery = false
+    @State private var showingTrailerStudio = false
     @State private var confirmDelete = false
     @State private var hardcover = false
     @State private var hardcoverOn = false // read once in .task: Keychain is an IPC call and init runs on every parent update
@@ -43,6 +45,14 @@ struct BookDetails: View {
                         .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { actionsHeight = $0 }
                 }
                 .sheet(isPresented: $editing) { EditDetails(library: library, bookId: bookId, metadata: meta) }
+                .sheet(isPresented: $showingWorldGallery) {
+                    BookWorldGalleryView(library: library, bookId: bookId, title: meta.title)
+                        .frame(minWidth: 720, minHeight: 560)
+                }
+                .sheet(isPresented: $showingTrailerStudio) {
+                    BookTrailerStudioView(library: library, bookId: bookId, title: meta.title)
+                        .frame(minWidth: 680, minHeight: 620)
+                }
                 .sheet(isPresented: $hardcover, onDismiss: { hardcoverOn = Keychain.hardcoverToken != nil }) { HardcoverSheet() }
                 .confirmationDialog("Delete “\(meta.title)”?", isPresented: $confirmDelete, titleVisibility: .visible) {
                     Button("Delete", role: .destructive) {
@@ -123,7 +133,7 @@ struct BookDetails: View {
         .frame(maxWidth: .infinity)
     }
 
-    private var hairline: some View { Color.white.opacity(0.08).frame(height: 1) }
+    private var hairline: some View { Nocturne.wash.opacity(0.08).frame(height: 1) }
 
     /// Rating and note, edited in place: saved a moment after the last change, when another book is picked, or on dismiss.
     private var reviewSection: some View {
@@ -134,7 +144,7 @@ struct BookDetails: View {
                 .font(.system(size: 13))
                 .foregroundStyle(Nocturne.textPrimary)
                 .padding(10)
-                .background(Color.white.opacity(0.05), in: .rect(cornerRadius: 10))
+                .background(Nocturne.wash.opacity(0.05), in: .rect(cornerRadius: 10))
                 .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Nocturne.glassBorder, lineWidth: 1))
             if review.note.count >= 400 {
                 Text("\(review.note.count)/\(Library.maxNoteLength)").font(.caption2).monospacedDigit().foregroundStyle(Nocturne.textSecondary)
@@ -219,6 +229,12 @@ struct BookDetails: View {
             .buttonStyle(GlassPill())
             .disabled(fetching)
             HStack(spacing: 10) {
+                Button { showingWorldGallery = true } label: { Label("World & Art", systemImage: "map").frame(maxWidth: .infinity) }
+                    .buttonStyle(GlassPill())
+                Button { showingTrailerStudio = true } label: { Label("Trailer", systemImage: "film").frame(maxWidth: .infinity) }
+                    .buttonStyle(GlassPill())
+            }
+            HStack(spacing: 10) {
                 Button { editing = true } label: { Label("Edit", systemImage: "pencil").frame(maxWidth: .infinity) }
                     .buttonStyle(GlassPill())
                 Button { confirmDelete = true } label: { Label("Delete", systemImage: "trash").frame(maxWidth: .infinity) }
@@ -261,7 +277,7 @@ private struct GlassPill: ButtonStyle {
             .font(.system(size: 13, weight: .medium))
             .foregroundStyle(tint)
             .padding(.horizontal, 14).frame(minHeight: 34)
-            .background(Color.white.opacity(configuration.isPressed ? 0.14 : 0.08), in: .capsule)
+            .background(Nocturne.wash.opacity(configuration.isPressed ? 0.14 : 0.08), in: .capsule)
             .overlay(Capsule().strokeBorder(Nocturne.glassBorder, lineWidth: 1))
     }
 }

@@ -172,6 +172,57 @@ import Testing
         }
     }
 
+    @Test func groupCardsKeepTheFirstThreeLiveCoversAndAllProgress() async throws {
+        let library = try await Self.seeded()
+        try await library.pool.write { db in
+            // Several shared authors, including two with the same sort key, and a deleted-only group.
+            try db.execute(sql: """
+                INSERT INTO author(name, sortName) VALUES ('A', 'Twin'), ('B', 'Twin'), ('Gone', 'Gone');
+                INSERT INTO bookAuthor
+                SELECT b.id, a.id, 1 FROM book b JOIN author a
+                WHERE a.name = 'A' OR (a.name = 'B' AND b.rowid % 2 = 0) OR (a.name = 'Gone' AND b.deleted = 1)
+                """)
+        }
+        try await library.pool.read { db in
+            for (edges, key, groups, sort, cards) in [
+                ("bookAuthor", "authorId", "author", "g.sortName", try Library.authorCards(db)),
+                ("bookTag", "tagId", "tag", "g.name", try Library.tagCards(db))
+            ] {
+                let rows = try Row.fetchAll(db, sql: """
+                    SELECT \(BookSummary.columns), g.name
+                    FROM \(edges) e JOIN \(groups) g ON g.id = e.\(key)
+                    JOIN book b ON b.id = e.bookId
+                    LEFT JOIN readingState rs ON rs.bookId = b.id AND rs.deleted = 0
+                    WHERE b.deleted = 0
+                    ORDER BY \(sort) COLLATE NOCASE, g.id, b.coverSHA IS NULL, b.series, b.seriesIndex, b.sortTitle, b.id
+                    """)
+                let grouped = Dictionary(grouping: rows) { $0[13] as String }
+                #expect(cards.map(\.name) == rows.map { $0[13] as String }.reduce(into: [String]()) {
+                    if $0.last != $1 { $0.append($1) }
+                })
+                for card in cards {
+                    let books = try #require(grouped[card.name]).map(BookSummary.init(row:))
+                    #expect(card.covers == Array(books.prefix(3)))
+                    #expect(card.count == books.count)
+                    let mean = books.reduce(0.0) { $0 + ($1.progress ?? 0) } / Double(books.count)
+                    #expect(abs(card.progress - mean) < 1e-9)
+                }
+            }
+        }
+    }
+
+    @Test func spotlightSummaryMatchesBoundedFetch() async throws {
+        for size in [0, 24] {
+            let library = try await Self.seeded(size)
+            for limit in [0, 1, 10, 100] {
+                let summary = try await library.recentBookSummary(limit: limit)
+                let books = try await library.books(BookQuery(sort: .dateAdded), limit: limit)
+                #expect(summary.count == books.count)
+                #expect(summary.newest == (books.first?.addedAt ?? 0))
+            }
+        }
+    }
+
     @Test func collectionMenuEmitsOnlyOnRealChanges() async throws {
         let library = try Library(root: Fixtures.tempDir())
         try library.seedSyntheticBooks(3)

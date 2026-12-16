@@ -35,7 +35,7 @@ public struct BookSummary: Sendable, Hashable, Identifiable, FetchableRecord, De
     }
 }
 
-public enum ReadingStatus: Sendable, Hashable { case unread, reading, finished }
+public enum ReadingStatus: String, Sendable, Codable, Hashable, CaseIterable { case unread, reading, finished }
 
 /// A sorted, filtered, optionally searched view of the library.
 ///
@@ -54,6 +54,7 @@ public struct BookQuery: Sendable, Hashable {
         case hasCover(Bool)
         /// The next unfinished volume of every series with a volume finished or in progress.
         case upNext
+        case smartShelf(SmartShelfDefinition)
     }
     public enum Sort: Sendable, Hashable { case title, author, dateAdded, recentlyRead, progress, finished, series, published, size, format }
 
@@ -132,7 +133,11 @@ public struct BookQuery: Sendable, Hashable {
         let (whereSQL, args) = conditions()
         // Only status filters read readingState, so every other count skips that join (and its table in the observed region).
         var needsStatus = false
-        switch filter { case .status, .upNext: needsStatus = true; default: break }
+        switch filter {
+        case .status, .upNext: needsStatus = true
+        case .smartShelf(let def): needsStatus = def.needsReadingState
+        default: break
+        }
         if hasExtraStatus { needsStatus = true }
         return try Int.fetchOne(db, sql: "SELECT count(*) FROM book b \(needsStatus ? joins : filterJoins) WHERE \(whereSQL)",
                                 arguments: args) ?? 0
@@ -145,6 +150,7 @@ public struct BookQuery: Sendable, Hashable {
     /// The filter or sort looks at readingState, so paging has to join it before ordering.
     private var readsStatus: Bool {
         if hasExtraStatus { return true }
+        if case .smartShelf(let def) = filter, def.needsReadingState { return true }
         return switch (filter, sort) {
         case (.status, _), (.upNext, _), (_, .recentlyRead), (_, .progress), (_, .finished): true
         default: false
@@ -159,6 +165,8 @@ public struct BookQuery: Sendable, Hashable {
         case .author: sql += " JOIN bookAuthor ba ON ba.bookId = b.id JOIN author a ON a.id = ba.authorId"
         case .tag: sql += " JOIN bookTag bt ON bt.bookId = b.id JOIN tag t ON t.id = bt.tagId"
         case .collection: sql += " JOIN collectionBook cb ON cb.bookId = b.id"
+        case .smartShelf(let def) where def.needsReview:
+            sql += " LEFT JOIN review rv ON rv.bookId = b.id AND rv.deleted = 0"
         default: break
         }
         return sql
@@ -180,6 +188,10 @@ public struct BookQuery: Sendable, Hashable {
         case .hasCover(let yes): sql.append(yes ? "b.coverSHA IS NOT NULL" : "b.coverSHA IS NULL")
         case .upNext:
             sql.append("b.id IN (\(Self.nextVolumeIDs(seriesIn: Self.startedSeries))) AND (rs.progress IS NULL OR rs.progress < 1)")
+        case .smartShelf(let def):
+            let (pred, predArgs) = def.sqlPredicate()
+            sql.append(pred)
+            args += predArgs
         }
         for extra in also {
             switch extra {
@@ -198,7 +210,7 @@ public struct BookQuery: Sendable, Hashable {
             case .status(.reading): sql.append("rs.progress > 0 AND rs.progress < 1")
             case .status(.finished): sql.append("rs.progress >= 1")
             case .hasCover(let yes): sql.append(yes ? "b.coverSHA IS NOT NULL" : "b.coverSHA IS NULL")
-            case .all, .upNext: break
+            case .all, .upNext, .smartShelf: break // a smart shelf is only ever the main filter
             }
         }
         if let pattern = Self.ftsPattern(search) {
@@ -278,6 +290,19 @@ extension Library {
                               bookHLC: try String.fetchOne(db, sql: "SELECT max(hlc) FROM book"))
     }
 
+    /// Summary of the newest books for Spotlight's unchanged-library check. Read only the
+    /// addedAt index, bounded by the same limit as the full fetch.
+    public func recentBookSummary(limit: Int) async throws -> (count: Int, newest: Double) {
+        try await pool.read { db in
+            let row = try Row.fetchOne(db, sql: """
+                SELECT count(*), coalesce(max(addedAt), 0) FROM (
+                    SELECT addedAt FROM book WHERE deleted = 0 ORDER BY addedAt DESC, id LIMIT ?
+                )
+                """, arguments: [limit])!
+            return (row[0], row[1])
+        }
+    }
+
     public func books(_ query: BookQuery, offset: Int = 0, limit: Int = 200) async throws -> [BookSummary] {
         try await pool.read { db in try query.fetch(db, offset: offset, limit: limit) }
     }
@@ -309,8 +334,20 @@ extension Library {
     }
 
     public func manifest(of bookId: String) async throws -> BookManifest? {
-        let json = try await pool.read { db in
-            try String.fetchOne(db, sql: "SELECT json FROM bookManifest WHERE bookId = ?", arguments: [bookId])
+        let read = { [pool] in
+            try await pool.read { db in
+                try String.fetchOne(db, sql: "SELECT json FROM bookManifest WHERE bookId = ?", arguments: [bookId])
+            }
+        }
+        var json = try await read()
+        // A synced book whose file arrived without one (e.g. an older build stored it): build it from the file now.
+        if json == nil, let row = try await pool.read({ db in
+            try Row.fetchOne(db, sql: "SELECT fileSHA, format FROM book WHERE id = ? AND deleted = 0", arguments: [bookId])
+                .map { ($0["fileSHA"] as String, $0["format"] as String) }
+        }), let format = BookFormat(rawValue: row.1), format != .pdf,
+           FileManager.default.fileExists(atPath: bookFileURL(sha: row.0, format: format).path) {
+            try writeManifest(sha: row.0, format: format)
+            json = try await read()
         }
         return try json.map { try JSONDecoder().decode(BookManifest.self, from: Data($0.utf8)) }
     }

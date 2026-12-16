@@ -33,6 +33,15 @@ struct CompanionTextTests {
         #expect(ReadText.readSoFar(chapters: chapters, spine: 9, progression: 0.5) == chapters) // stale index: all, no crash
     }
 
+    @Test func leftOffIsTheLastTwoSentencesRead() {
+        let read = ["Ch0 Mara sails north.", "First one.  Second one. Third one?\nFourth \"one\" here.", ""]
+        #expect(ReadText.leftOff(read) == "Third one? Fourth \"one\" here.") // trailing empty (nothing read yet) skipped
+        #expect(ReadText.leftOff(read, count: 1) == "Fourth \"one\" here.")
+        #expect(ReadText.leftOff(["Only one."]) == "Only one.")
+        #expect(ReadText.leftOff(["Done here. Stopped mid"]) == "Done here. Stopped mid…") // cut at the reading position
+        #expect(ReadText.leftOff([]).isEmpty && ReadText.leftOff(["", "  \n"]).isEmpty)
+    }
+
     @Test func chunksRespectTheLimitAndBoundaries() {
         let para = (1...30).map { "Sentence number \($0) is here." }.joined(separator: " ")
         let text = ["Short one.", para, "Tail paragraph.", String(repeating: "x", count: 500)].joined(separator: "\n")
@@ -183,6 +192,21 @@ struct CompanionSeriesTests {
         #expect(CompanionModel.missingNote([2, 3, 5]) == "Books 2, 3, and 5 aren't in your library, so the recap skips them.")
     }
 
+    @Test func readSoFarDropsContentsLinesNamingLaterChapters() {
+        let book = ["Contents\nChapter I. The Cyclone\nChapter II. The Winged Monkeys\nThe Winged Monkeys came.",
+                    "Chapter I\nThe Cyclone\nDorothy lived in Kansas.", "CHAPTER II\nThe Winged Monkeys\nThey flew."]
+        let read = ReadText.readSoFar(chapters: book, spine: 1, progression: 1)
+        #expect(read == ["Contents\nChapter I. The Cyclone\nThe Winged Monkeys came.", book[1]]) // prose line stays (> heading)
+    }
+
+    @Test func dropUnseenRemovesSentencesNamingWhatTheReaderHasNotMet() {
+        let seen = ReadText.seenWords("Dorothy and the Scarecrow reach the Emerald City. The Lion is afraid. Oz waits.")
+        let recap = "Dorothy's friends reach the Emerald City.\nThe Winged Monkeys carry her off. Oz is a Humbug! The Lion is afraid."
+        #expect(ReadText.dropUnseen(recap, seen: seen) == "Dorothy's friends reach the Emerald City.\nThe Lion is afraid.")
+        #expect(ReadText.dropUnseen("Then Glinda grants the wish.", seen: seen).isEmpty)
+        #expect(ReadText.dropUnseen("Then Doro", seen: seen, complete: false) == "Then ") // half a word mid-stream waits
+    }
+
     @Test func promptFencesPassagesAndEndsWithTheOneQuestion() {
         let p = Companion.prompt(passages: ["“Is the Wu in Wu Yuan the same as in Wu Sheng?” he asked.", "Wu Qiming nodded."],
                                  task: "Answer only this question: Who is Wu Qiming?")
@@ -202,7 +226,7 @@ struct CompanionSeriesTests {
         // QUIRE_COMPANION_SPINE_LIMIT: treat only the first N spine items as the book (a novel-length slice of a serial).
         let limit = env["QUIRE_COMPANION_SPINE_LIMIT"].flatMap(Int.init) ?? .max
         let chapters = epub.manifest.spine.prefix(limit).map { (try? epub.data(forHref: $0.href)).map(EPUB.plainText(xhtml:)) ?? "" }
-        let (spine, progression) = quarter(of: chapters)
+        let (spine, progression) = quarter(of: chapters, at: env["QUIRE_COMPANION_AT"].flatMap(Double.init) ?? 0.25)
         let total = chapters.map(\.count).reduce(0, +)
         let read = ReadText.readSoFar(chapters: chapters, spine: spine, progression: progression)
         let cache = URL.temporaryDirectory.appending(path: "companion-\(UUID().uuidString)")
@@ -234,12 +258,12 @@ struct CompanionSeriesTests {
         try? FileManager.default.removeItem(at: cache)
     }
 
-    /// ~25% of the book by characters: (spine, progression).
-    func quarter(of chapters: [String]) -> (Int, Double) {
-        let total = chapters.map(\.count).reduce(0, +)
+    /// `at` (default 25%) of the book by characters: (spine, progression). `QUIRE_COMPANION_AT=0.42` for Story so far.
+    func quarter(of chapters: [String], at: Double = 0.25) -> (Int, Double) {
+        let total = chapters.map(\.count).reduce(0, +), target = Int(Double(total) * at)
         var acc = 0, spine = 0
-        while spine < chapters.count - 1, acc + chapters[spine].count < total / 4 { acc += chapters[spine].count; spine += 1 }
-        return (spine, Double(total / 4 - acc) / Double(max(chapters[spine].count, 1)))
+        while spine < chapters.count - 1, acc + chapters[spine].count < target { acc += chapters[spine].count; spine += 1 }
+        return (spine, Double(target - acc) / Double(max(chapters[spine].count, 1)))
     }
 
     /// X-Ray a quarter of the way into the book, twice (second from cache), and Explain on a paragraph read last.

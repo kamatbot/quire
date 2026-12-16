@@ -1099,6 +1099,7 @@ struct WorldMapView: View {
     // without one draw the procedural map.
     @State private var art: CGImage?
     @State private var paintError: String?
+    @State private var shareCardPNG: Data?
 
     private func makeScene(selected: String?) -> MapScene? {
         world.map { MapScene(places: companion.places, geometry: geometry, base: $0, relief: relief, seed: MapLayout.seed(companion.bookId),
@@ -1148,11 +1149,33 @@ struct WorldMapView: View {
                     generating
                 }
                 VStack {
-                    HStack {
+                    HStack(spacing: 8) {
                         Button { companion.showingMap = false } label: { Image(systemName: "xmark").frame(width: 32, height: 32) }
                             .buttonStyle(.glass).buttonBorderShape(.circle)
                             .accessibilityLabel("Close map")
+                        Text(companion.boundaryLabel)
+                            .font(.caption.weight(.medium))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .glassEffect(.regular, in: .capsule)
                         Spacer()
+                        if companion.library != nil {
+                            Button {
+                                companion.openSceneComposer(kind: .place, title: "\(companion.bookTitle) Scene")
+                            } label: {
+                                Label("Create Scene", systemImage: "wand.and.stars")
+                                    .font(.caption.weight(.semibold))
+                            }
+                            .buttonStyle(.glass).buttonBorderShape(.capsule)
+
+                            Button {
+                                companion.showingWorldGallery = true
+                            } label: {
+                                Label("World Gallery", systemImage: "photo.on.rectangle.angled")
+                                    .font(.caption.weight(.semibold))
+                            }
+                            .buttonStyle(.glass).buttonBorderShape(.capsule)
+                        }
                     }
                     Spacer()
                     bottom
@@ -1165,6 +1188,22 @@ struct WorldMapView: View {
         .onChange(of: companion.places) { rebuild() }
         .onChange(of: companion.bookId) { rebuild() }
         .task(id: artName) { await paint() }
+        .sheet(isPresented: Bindable(companion).showingWorldGallery) {
+            if let library = companion.library {
+                BookWorldGalleryView(library: library, bookId: companion.bookId, title: companion.bookTitle)
+            }
+        }
+        .sheet(item: Bindable(companion).sceneComposerTarget) { target in
+            if let library = companion.library {
+                SceneComposerSheet(
+                    library: library,
+                    target: target,
+                    clearedAssets: companion.clearedWorldAssets
+                ) { _ in
+                    Task { await companion.refreshClearedWorldAssets() }
+                }
+            }
+        }
     }
 
     /// Cached art is shown as is; otherwise one Gemini call paints the world from the places' description.
@@ -1179,6 +1218,7 @@ struct WorldMapView: View {
             try Task.checkCancellation()
             guard let image = Companion.image(out.data) else { throw Gemini.Failure(message: "The painted map could not be read.") }
             companionCache.saveMapArt(out.data, name: name, ext: out.ext)
+            await companion.recordMapInWorldArchive(title: "World of \(companion.bookTitle)", data: out.data, ext: out.ext)
             art = image
         } catch is CancellationError {
         } catch { if !Task.isCancelled { paintError = error.localizedDescription } }
@@ -1249,9 +1289,21 @@ struct WorldMapView: View {
                 }
                     .buttonStyle(.glass).buttonBorderShape(.capsule)
                     .disabled(companion.isWorking)
+                if let art {
+                    Button("Share Card", systemImage: "square.and.arrow.up") {
+                        shareCardPNG = ShareCardRenderer.renderPNG(
+                            WorldMapShareCard(bookTitle: companion.bookTitle, mapImage: art),
+                            proposedSize: CGSize(width: 675, height: 540)
+                        )
+                    }
+                    .buttonStyle(.glass).buttonBorderShape(.capsule)
+                }
             }
         }
         .frame(maxWidth: 520)
+        .sheet(isPresented: Binding(get: { shareCardPNG != nil }, set: { if !$0 { shareCardPNG = nil } })) {
+            if let shareCardPNG { ShareCardPreviewSheet(title: "World Map Card", pngData: shareCardPNG) }
+        }
     }
 
     private func card(_ p: MapPlace) -> some View {
@@ -1262,8 +1314,28 @@ struct WorldMapView: View {
                     .padding(.horizontal, 8).padding(.vertical, 2).background(.fill.secondary, in: .capsule)
             }
             Text(p.summary).font(typeface.companionFont).lineSpacing(3).frame(maxWidth: .infinity, alignment: .leading)
-            Button("Tell Me More", systemImage: "sparkles") { companion.showingMap = false; companion.whoIs(p.name, title: "About this place") }
-                .buttonStyle(.glassProminent).buttonBorderShape(.capsule)
+            HStack(spacing: 8) {
+                Button("Tell Me More", systemImage: "sparkles") { companion.showingMap = false; companion.whoIs(p.name, title: "About this place") }
+                    .buttonStyle(.glassProminent).buttonBorderShape(.capsule)
+                Button("Preview Passage", systemImage: "book.pages") {
+                    Task { await companion.previewPassage(matching: p.name, label: p.name) }
+                }
+                .buttonStyle(.glass).buttonBorderShape(.capsule)
+                if companion.library != nil {
+                    Button("Create Scene", systemImage: "wand.and.stars") {
+                        companion.openSceneComposer(
+                            entryKey: SceneComposerService.entryKey(for: p.name),
+                            kind: .place,
+                            title: p.name,
+                            summary: "\(p.kind.capitalized). \(p.summary)"
+                        )
+                    }
+                    .buttonStyle(.glass).buttonBorderShape(.capsule)
+                }
+            }
+            Text("Save Passage / Return — previewing holds your reading place.")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
         }
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)

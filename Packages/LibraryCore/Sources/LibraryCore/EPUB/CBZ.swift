@@ -40,6 +40,15 @@ public final class CBZ {
 
     static func pageHref(_ i: Int) -> String { String(format: "pages/%04d.html", i + 1) }
 
+    public var pageCount: Int { images.count }
+
+    public func pageImageData(at index: Int) throws -> Data {
+        guard images.indices.contains(index) else {
+            throw EPUBError.missingResource(Self.pageHref(index))
+        }
+        return try zip.data(forHref: images[index])
+    }
+
     public func coverData() throws -> Data? { try data(forHref: images[0]) }
 
     public func data(forHref href: String) throws -> Data {

@@ -23,16 +23,19 @@ extension EPUBReaderModel {
         .sorted { ($0.locator.spineIndex, $0.locator.progression) < ($1.locator.spineIndex, $1.locator.progression) }
     }
 
-    /// Removes the bookmark(s) on this page, or adds one at the page's first text.
-    func toggleBookmark() async {
-        guard isReady else { return }
+    /// Removes the bookmark(s) on this page, or adds one at the page's first text. Returns whether it took.
+    @discardableResult
+    func toggleBookmark() async -> Bool {
+        guard isReady else { return false }
+        var ok = true
         if pageBookmarks.isEmpty {
             let text = position.text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
-            _ = try? await library.addBookmark(bookId: bookId, locator: locator.json, text: String(text.prefix(80)))
+            ok = (try? await library.addBookmark(bookId: bookId, locator: locator.json, text: String(text.prefix(80)))) != nil
         } else {
-            for id in pageBookmarks { try? await library.deleteAnnotation(id) }
+            for id in pageBookmarks { if (try? await library.deleteAnnotation(id)) == nil { ok = false } }
         }
         await loadAnnotations()
+        return ok
     }
 
     func go(to bookmark: Bookmark) async {

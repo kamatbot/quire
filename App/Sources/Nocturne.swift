@@ -3,18 +3,24 @@
 
 import SwiftUI
 
-/// Nocturne Stage library look: obsidian room, glass panels, gold accents.
-/// Library only; the reader keeps its own themes.
+/// Nocturne Stage library look (design/nocturne-stage-ux-guide/UX-GUIDE.md §3): obsidian room, glass panels, gold accents.
+/// Library chrome only; the reader keeps its own themes. Tokens follow the app appearance: dark is Nocturne,
+/// light is the Book Clubs paper look. Cover art (cloths, ivory, silverInk) is the same in both.
 enum Nocturne {
-    static let obsidian = Color(red: 0.051, green: 0.063, blue: 0.086) // #0D1016
-    static let panel = Color(red: 0.078, green: 0.094, blue: 0.133) // #141822, under glass at 0.68–0.72
-    static let glassBorder = Color.white.opacity(0.11)
-    static let glassHighlight = Color.white.opacity(0.18)
-    static let textPrimary = Color(red: 0.953, green: 0.957, blue: 0.965) // #F3F4F6
-    static let textSecondary = Color(red: 0.612, green: 0.639, blue: 0.698) // #9CA3B2
-    static let textTertiary = Color(red: 0.424, green: 0.455, blue: 0.518) // #6C7484
+    private static func rgb(_ v: Int) -> Color {
+        Color(red: Double(v >> 16 & 0xFF) / 255, green: Double(v >> 8 & 0xFF) / 255, blue: Double(v & 0xFF) / 255)
+    }
+    static let obsidian = Color(light: rgb(0xF7F5EF), dark: Color(red: 0.051, green: 0.063, blue: 0.086)) // dark #0D1016
+    static let panel = Color(light: rgb(0xFFFEFA), dark: Color(red: 0.078, green: 0.094, blue: 0.133)) // dark #141822, under glass at 0.68–0.72
+    /// Hover/selected washes, hairlines, tracks: white on dark, black on light.
+    static let wash = Color(light: .black, dark: .white)
+    static let glassBorder = Color(light: .black.opacity(0.10), dark: .white.opacity(0.11))
+    static let glassHighlight = Color(light: .black.opacity(0.06), dark: .white.opacity(0.18))
+    static let textPrimary = Color(light: rgb(0x182E30), dark: Color(red: 0.953, green: 0.957, blue: 0.965)) // dark #F3F4F6
+    static let textSecondary = Color(light: rgb(0x646963), dark: Color(red: 0.612, green: 0.639, blue: 0.698)) // dark #9CA3B2
+    static let textTertiary = Color(light: rgb(0x8A8F88), dark: Color(red: 0.424, green: 0.455, blue: 0.518)) // dark #6C7484
     static let gold = Color(red: 0.875, green: 0.694, blue: 0.337) // #DFB156
-    static let goldText = Color(red: 0.922, green: 0.788, blue: 0.490) // #EBC97D
+    static let goldText = Color(light: rgb(0x92622E), dark: Color(red: 0.922, green: 0.788, blue: 0.490)) // dark #EBC97D
     static let silver = LinearGradient(colors: [Color(red: 0.933, green: 0.957, blue: 0.988), Color(red: 0.784, green: 0.867, blue: 0.957)],
                                        startPoint: .top, endPoint: .bottom) // #EEF4FC → #C8DDF4
     static let silverInk = Color(red: 0.043, green: 0.063, blue: 0.094) // #0B1018
@@ -33,13 +39,18 @@ enum Nocturne {
         cloths[title.unicodeScalars.reduce(0) { ($0 &* 31 &+ Int($1.value)) & 0xFFFF } % cloths.count]
     }
 
-    /// Twilight glow from a sampled cover colour, kept moody so a neon cover never washes out the room:
-    /// saturation clamped to 0.24…0.48, brightness to 0.26…0.42. The secondary wash is 0.04 darker.
+    /// Cover-tinted room glow. Dark: moody twilight, saturation clamped 0.24…0.48, brightness 0.26…0.42, so a neon
+    /// cover never washes out the room. Light: pale tint, saturation 0.10…0.22, brightness 0.88…0.95.
+    /// The secondary wash is 0.04 darker.
     static func stageGlow(_ cover: Color) -> (primary: Color, secondary: Color) {
         let c = cover.resolve(in: EnvironmentValues())
         let (h, s, b) = hsb(Double(c.red), Double(c.green), Double(c.blue))
-        let sat = min(max(s, 0.24), 0.48), bri = min(max(b, 0.26), 0.42)
-        return (Color(hue: h, saturation: sat, brightness: bri), Color(hue: h, saturation: sat, brightness: bri - 0.04))
+        func tint(_ sat: ClosedRange<Double>, _ bri: ClosedRange<Double>, _ drop: Double) -> (Color, Color) {
+            let sa = min(max(s, sat.lowerBound), sat.upperBound), br = min(max(b, bri.lowerBound), bri.upperBound)
+            return (Color(hue: h, saturation: sa, brightness: br), Color(hue: h, saturation: sa, brightness: br - drop))
+        }
+        let d = tint(0.24...0.48, 0.26...0.42, 0.04), l = tint(0.10...0.22, 0.88...0.95, 0.04)
+        return (Color(light: l.0, dark: d.0), Color(light: l.1, dark: d.1))
     }
 
     static func hsb(_ r: Double, _ g: Double, _ b: Double) -> (h: Double, s: Double, b: Double) {
@@ -67,7 +78,7 @@ extension View {
 }
 
 /// Ice-frosted silver capsule: Resume Reading, Read.
-/// The Quire mark: app-icon logo and serif wordmark, in the header.
+/// The Quire mark: app-icon logo and serif wordmark. Mac header; iPad library column.
 struct QuireMark: View {
     var body: some View {
         HStack(spacing: 10) {
@@ -80,7 +91,8 @@ struct QuireMark: View {
     }
 }
 
-/// A library column's title.
+/// A library column's title. On iPad (regular width) the sidebar's root list shows the Quire mark instead, so the
+/// brand stays visible with the sidebar hidden; the list's name and count move to the sidebar title.
 struct ColumnTitle: ViewModifier {
     let title: String
     let subtitle: String

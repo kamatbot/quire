@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 The Quire authors
 
+import CoreSpotlight
 import LibraryCore
 import ReaderKit
 import SwiftUI
@@ -9,13 +10,14 @@ import SwiftUI
 struct QuireApp: App {
     let library: Result<Library, Error>
     let agents: AgentAccess?
+    let watchFolder: WatchFolderMonitor?
 
     init() {
         let support = URL.applicationSupportDirectory.appending(path: "Quire")
         var root = support.appending(path: "Library")
         var seed = 0
         #if DEBUG
-        // Performance work only: `-seedDemoBooks <n>` uses a separate DemoLibrary folder, seeded once when created.
+        // Demo library: `-seedDemoBooks <n>` uses a separate DemoLibrary folder, seeded once when created.
         // Delete …/Quire/DemoLibrary to re-seed. Real data is never touched.
         seed = UserDefaults.standard.integer(forKey: "seedDemoBooks")
         if seed > 0 { root = support.appending(path: "DemoLibrary") }
@@ -24,31 +26,78 @@ struct QuireApp: App {
         library = Result {
             let library = try Library(root: root)
             if seed > 0, fresh {
-                let start = ContinuousClock.now
                 try library.seedSyntheticBooks(seed)
-                Perf.log.notice("seeded \(seed) demo books in \(Perf.ms(.now - start), format: .fixed(precision: 0), privacy: .public) ms")
+            }
+            // A new library starts with the bundled guide.
+            if fresh, seed == 0, let guide = Bundle.main.url(forResource: "Quire-Readers-Guide", withExtension: "epub") {
+                Task.detached(priority: .utility) { _ = await library.importFiles([guide]) }
             }
             return library
         }
+        if case .success(let l) = library {
+            LibraryAccessor.shared.activeLibrary = l
+            let bridge = ReaderNavigationBridge.shared
+            ReaderDetourBridge.shared.onQueueDetour = { req in
+                bridge.queue(ReaderJumpRequest(
+                    bookId: req.bookId,
+                    locatorJSON: req.locatorJSON ?? "",
+                    searchFallback: req.searchFallback,
+                    isDetour: req.isDetour
+                ))
+            }
+            let runExtras = seed == 0
+            Task.detached(priority: .utility) { [l, runExtras] in
+                await l.runDeferredStartupMaintenance()
+                if runExtras {
+                    await SpotlightIndexer.sync(l)
+                }
+            }
+        }
         // The demo library is synthetic: never expose it to agents.
-        if case .success(let l) = library, seed == 0 { agents = AgentAccess(library: l) } else { agents = nil }
+        if case .success(let l) = library, seed == 0 {
+            agents = AgentAccess(library: l)
+            let monitor = WatchFolderMonitor(library: l)
+            monitor.restoreSavedFolder()
+            watchFolder = monitor
+        } else {
+            agents = nil
+            watchFolder = nil
+        }
     }
 
     var body: some Scene {
-        WindowGroup {
+        // A fixed id: without one, macOS saves the window frame under the content's type name, so any change to
+        // the root view's modifiers forgot the user's window size (build 12 reopened at 900×450).
+        WindowGroup(id: "library") {
             switch library {
             case .success(let library):
-                RootView(library: library).environment(agents)
+                RootView(library: library)
+                    .environment(agents)
+                    .environment(watchFolder)
             case .failure(let error):
                 ContentUnavailableView("Can’t open the library", systemImage: "exclamationmark.triangle",
                                        description: Text(error.localizedDescription))
             }
         }
+        .defaultSize(width: 1320, height: 860)
         .windowToolbarStyle(.unified)
         .commands {
             CommandGroup(after: .importExport) {
                 CalibreImportCommand()
+                WatchFolderCommandGroup(monitor: watchFolder)
             }
+            CommandGroup(after: .toolbar) { AppearanceCommand() }
+        }
+    }
+}
+
+private struct AppearanceCommand: View {
+    @AppStorage(AppAppearance.key) private var appearance = AppAppearance.dark
+
+    var body: some View {
+        Picker("Appearance", selection: $appearance) {
+            Text("Dark").tag(AppAppearance.dark)
+            Text("Light").tag(AppAppearance.light)
         }
     }
 }
@@ -64,7 +113,10 @@ private struct CalibreImportCommand: View {
 }
 
 enum SidebarItem: Hashable {
-    case all, reading, unread, finished, recent, collection(id: String, name: String), authors, series, tags
+    case all, reading, unread, finished, recent
+    case collection(id: String, name: String)
+    case smartShelf(id: String, name: String)
+    case authors, series, tags, highlights, stats
     case upNext
     /// Mac: the MCP screen.
     case agents
@@ -86,11 +138,17 @@ struct RootView: View {
     @State private var counts = SidebarCounts()
     @State private var reading: OpenBook?
     @State private var problem: Problem?
+    @State private var openAfterSheet: String?
+    @State private var importer = Importer()
     @State private var collectionActions = SidebarCollectionActions()
-    @Environment(\.horizontalSizeClass) private var sizeClass
-    @Environment(\.scenePhase) private var scenePhase
+    @State private var smartShelves: [SmartShelf] = []
+    @State private var smartShelfActions = SidebarSmartShelfActions()
+    @State private var intentRouter = QuireIntentRouter.shared
+    @AppStorage(AppAppearance.key) private var appearance = AppAppearance.dark
     @AppStorage("railExpanded") private var railExpanded = true
     @Environment(AgentAccess.self) private var agents: AgentAccess?
+    @Environment(WatchFolderMonitor.self) private var watchFolder: WatchFolderMonitor?
+    @State private var pickingDropFolder = false
     /// 0: under 980pt, 1: under 1240pt, 2: wider. A coarse bucket, so a window drag doesn't re-render per pixel.
     @State private var widthClass = 2
 
@@ -98,11 +156,56 @@ struct RootView: View {
 
     var body: some View {
         content
+            .environment(importer)
+            .onChange(of: importer.openID) { _, id in
+                guard let id else { return }
+                importer.openID = nil
+                open(id)
+            }
+            .sheet(item: $importer.report, onDismiss: openPending) { report in
+                ImportResults(library: library, result: report) { id in
+                    openAfterSheet = id
+                    importer.report = nil
+                }
+            }
             // Closing a book: a soft settle as it goes back on the shelf (opening has its own, in the reader).
             .sensoryFeedback(.impact(weight: .medium, intensity: 1.0), trigger: reading == nil) { old, new in new && !old }
-            // Files / Mail / share sheet "Open in Quire", Finder "Open With": import, then read.
-            .onOpenURL { url in Task { await openFile(url) } }
+            // Files / Mail / share sheet "Open in Quire", Finder "Open With", deep links: route safely.
+            .onOpenURL { url in
+                switch QuireDeepLink.parse(url) {
+                case .continueReading:
+                    Task {
+                        if (try? await intentRouter.openMostRecentBook(in: library)) == nil {
+                            problem = Problem(title: "No books to continue", message: "Import a book into your library to start reading.")
+                        }
+                    }
+                case .openBook(let bookId):
+                    Task {
+                        if (try? await library.summary(id: bookId)) != nil {
+                            open(bookId)
+                        } else {
+                            problem = Problem(title: "Book unavailable", message: "This book is no longer in your library.")
+                        }
+                    }
+                case .file(let fileURL):
+                    Task { await openFile(fileURL) }
+                case .unsupported:
+                    break
+                }
+            }
+            .onContinueUserActivity(CSSearchableItemActionType) { activity in
+                if let bookId = SpotlightIndexer.bookId(from: activity) {
+                    open(bookId)
+                }
+            }
+            .onChange(of: intentRouter.pendingRequest, initial: true) {
+                if let req = intentRouter.consume() {
+                    open(req.bookId, catchUp: req.catchUp)
+                }
+            }
             .handlesExternalEvents(preferring: ["*"], allowing: ["*"]) // Mac: reuse this window, no new one per file
+            // ponytail: on iPad this alert can't present over an open reader (fullScreenCover), so a failed import while
+            // reading goes unseen; attach a second alert inside the cover if that turns out to matter.
             .alert(problem?.title ?? "", isPresented: Binding(get: { problem != nil }, set: { if !$0 { problem = nil } })) {
                 Button("OK", role: .cancel) {}
             } message: {
@@ -116,11 +219,6 @@ struct RootView: View {
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
         let result = await library.importFiles([url]).first
-        // iOS hands us a copy in Documents/Inbox; that copy is ours to remove, imported or not. Never touch a file elsewhere.
-        let inbox = URL.documentsDirectory.appending(path: "Inbox").resolvingSymlinksInPath().standardizedFileURL
-        if url.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL == inbox {
-            try? FileManager.default.removeItem(at: url)
-        }
         switch result {
         case .imported(let id), .duplicate(let id): open(id)
         case .failed(let reason): problem = Problem(title: "Can’t import this book", message: reason)
@@ -163,8 +261,20 @@ struct RootView: View {
         .animation(.smooth(duration: 0.25), value: railCompact)
         .onGeometryChange(for: Int.self) { $0.size.width < 980 ? 0 : $0.size.width < 1240 ? 1 : 2 } action: { widthClass = $0 }
         .modifier(SidebarCollectionDialogs(library: library, actions: collectionActions, selection: $selection))
+        .modifier(SidebarSmartShelfDialogs(library: library, actions: smartShelfActions, selection: $selection))
+        .background {
+            Color.clear.fileImporter(isPresented: $pickingDropFolder, allowedContentTypes: [.folder]) { result in
+                if case .success(let url) = result {
+                    do { try watchFolder?.setFolder(url) }
+                    catch { problem = Problem(title: "Can’t watch folder", message: error.localizedDescription) }
+                }
+            }
+        }
+        .focusedSceneValue(\.chooseDropFolder) { pickingDropFolder = true }
+        .task { await library.migrateLegacyReadingDaysIfNeeded() }
         .task { await observeSidebar() }
-        .preferredColorScheme(.dark)
+        .task { await observeSmartShelves() }
+        .preferredColorScheme(appearance.scheme)
     }
 
     @ToolbarContentBuilder private var macToolbar: some ToolbarContent {
@@ -172,6 +282,11 @@ struct RootView: View {
             .sharedBackgroundVisibility(.hidden)
         ToolbarItem(placement: .principal) {
             if Self.scopes.contains(where: { $0.1 == (selection ?? .all) }) { scopePicker }
+        }
+        if let watchFolder {
+            ToolbarItem {
+                WatchFolderToolbarButton(monitor: watchFolder) { pickingDropFolder = true }
+            }
         }
     }
 
@@ -221,10 +336,26 @@ struct RootView: View {
                         .foregroundStyle(Nocturne.textSecondary)
                         .padding(.horizontal, 10).frame(height: 32)
                         .help("New Collection")
+                    railHeader("Smart Shelves")
+                    ForEach(smartShelves) { shelf in
+                        railRow(shelf.name, "sparkles.rectangle.stack", .smartShelf(id: shelf.id, name: shelf.name), shelf.bookCount ?? 0)
+                            .contextMenu {
+                                Button("Edit Rules…", systemImage: "slider.horizontal.3") { smartShelfActions.editing = shelf }
+                                Button("Delete", systemImage: "trash", role: .destructive) { smartShelfActions.deleting = shelf }
+                            }
+                    }
+                    NewSmartShelfSidebarButton { smartShelfActions.creating = true }
+                        .labelStyle(RailLabelStyle(compact: railCompact))
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(Nocturne.textSecondary)
+                        .padding(.horizontal, 10).frame(height: 32)
+                        .help("New Smart Shelf")
                     railHeader("Browse")
                     railRow("Authors", "person.2", .authors, counts.authors)
                     railRow("Series", "books.vertical.circle", .series, counts.series)
                     railRow("Tags", "tag", .tags, counts.tags)
+                    railRow("Highlights", "highlighter", .highlights, 0)
+                    railRow("Reading Stats", "chart.bar.xaxis", .stats, 0)
                 }
                 .padding(10)
             }
@@ -232,7 +363,7 @@ struct RootView: View {
             VStack(alignment: railCompact ? .center : .leading, spacing: 12) {
                 actions
                 // ponytail: DailyGoalView has no ring-only form yet; hidden when compact, add a `compact` flag when it does.
-                if !railCompact { DailyGoalView() }
+                if !railCompact { DailyGoalView(library: library) { selection = .stats } }
                 buildLine
             }
             .padding(12)
@@ -269,7 +400,7 @@ struct RootView: View {
             .foregroundStyle(on ? Nocturne.textPrimary : Nocturne.textSecondary)
             .padding(.horizontal, 10).frame(height: 32)
             .frame(maxWidth: .infinity, alignment: railCompact ? .center : .leading)
-            .background(on ? Color.white.opacity(0.09) : .clear, in: .rect(cornerRadius: 9, style: .continuous))
+            .background(on ? Nocturne.wash.opacity(0.09) : .clear, in: .rect(cornerRadius: 9, style: .continuous))
             .contentShape(.rect)
         }
         .buttonStyle(.plain)
@@ -278,13 +409,23 @@ struct RootView: View {
         .accessibilityAddTraits(on ? .isSelected : [])
     }
 
-    /// MCP as a real button, above the reading goal.
+    /// MCP and appearance as real buttons, above the reading goal (MCP serves the library on localhost).
     @ViewBuilder private var actions: some View {
-        if let agents {
-            RailAction(title: "MCP", icon: "sparkles", dot: agents.running ? Nocturne.syncGreen : nil,
-                       compact: railCompact, on: selection == .agents) { selection = .agents }
-                .help(agents.running ? "MCP is on: AI agents can use your library" : "Connect AI agents to your library")
+        let layout = railCompact ? AnyLayout(VStackLayout(spacing: 8)) : AnyLayout(HStackLayout(spacing: 8))
+        layout {
+            if let agents {
+                RailAction(title: "MCP", icon: "sparkles", dot: agents.running ? Nocturne.syncGreen : nil,
+                           compact: railCompact, on: selection == .agents) { selection = .agents }
+                    .help(agents.running ? "MCP is on: AI agents can use your library" : "Connect AI agents to your library")
+            }
+            appearanceToggle
         }
+    }
+
+    private var appearanceToggle: some View {
+        RailAction(title: appearance == .dark ? "Light Mode" : "Dark Mode", icon: appearance == .dark ? "sun.max" : "moon",
+                   dot: nil, compact: true, on: false) { appearance = appearance.toggled }
+            .help(appearance == .dark ? "Switch to light mode" : "Switch to dark mode")
     }
 
     @ViewBuilder private var buildLine: some View {
@@ -308,6 +449,21 @@ struct RootView: View {
         } catch {}
     }
 
+    private func observeSmartShelves() async {
+        do {
+            for try await shelves in library.observeSmartShelves() where shelves != smartShelves {
+                smartShelves = shelves
+                if case .smartShelf(let id, let name) = selection {
+                    if let match = shelves.first(where: { $0.id == id }) {
+                        if match.name != name { selection = .smartShelf(id: id, name: match.name) }
+                    } else {
+                        selection = .all
+                    }
+                }
+            }
+        } catch {}
+    }
+
     private func libraryView(_ scope: Scope, root: Bool = false) -> LibraryView {
         LibraryView(library: library, scope: scope, root: root, open: { open($0) }, catchUp: { open($0.id, catchUp: true) })
     }
@@ -317,6 +473,10 @@ struct RootView: View {
             // One view for every list: switching keeps the current books on screen until the new list's first page
             // is ready, instead of a new empty view each click.
             libraryView(scope, root: true)
+        } else if selection == .highlights {
+            GlobalHighlightsView(library: library, openBook: { open($0) })
+        } else if selection == .stats {
+            ReadingStatsView(library: library)
         } else if selection == .agents {
             if let agents { AgentsScreen(access: agents) }
         } else {
@@ -333,14 +493,36 @@ struct RootView: View {
         case .recent: Scope(title: "Recently Added", recentOnly: true)
         case .upNext: Scope(title: "Up Next", filter: .upNext)
         case .collection(let id, let name): Scope(title: name, filter: .collection(id: id))
-        case .authors, .series, .tags, .agents: nil
+        case .smartShelf(let id, let name):
+            if let shelf = smartShelves.first(where: { $0.id == id }) {
+                Scope(title: shelf.name, filter: .smartShelf(shelf.definition))
+            } else {
+                Scope(title: name, filter: .smartShelf(SmartShelfDefinition()))
+            }
+        case .authors, .series, .tags, .highlights, .stats, .agents: nil
         }
+    }
+
+    /// Wait for the import sheet to close before presenting the reader.
+    private func openPending() {
+        defer { openAfterSheet = nil }
+        if let id = openAfterSheet { open(id) }
     }
 
     private func open(_ bookId: String, catchUp: Bool = false) {
         withAnimation(.smooth(duration: 0.35)) { reading = OpenBook(id: bookId, catchUp: catchUp) }
     }
+}
 
+private extension Library {
+    @MainActor
+    func migrateLegacyReadingDaysIfNeeded() async {
+        // Only the real library: the DEBUG demo and screenshot libraries must not take the user's reading history.
+        guard root.lastPathComponent == "Library" else { return }
+        let legacy = ReadingLog.shared.legacyDays
+        guard !legacy.isEmpty, (try? await migrateLegacyReadingDays(legacy)) != nil else { return }
+        ReadingLog.shared.clearLegacyDays()
+    }
 }
 
 /// Rail footer labels: icon only when the rail is compact.
@@ -441,7 +623,7 @@ struct RailAction: View {
             }
             .foregroundStyle(on ? Nocturne.textPrimary : Nocturne.textSecondary)
             .frame(maxWidth: compact ? 40 : .infinity).frame(height: 34)
-            .background(Color.white.opacity(on ? 0.12 : hovering ? 0.09 : 0.05), in: .rect(cornerRadius: 10, style: .continuous))
+            .background(Nocturne.wash.opacity(on ? 0.12 : hovering ? 0.09 : 0.05), in: .rect(cornerRadius: 10, style: .continuous))
             .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(on ? Nocturne.gold.opacity(0.5) : Nocturne.glassBorder, lineWidth: 1))
             .overlay(alignment: .topTrailing) {
                 if let dot { Circle().fill(dot).frame(width: 6, height: 6).shadow(color: dot, radius: 3).padding(6) }

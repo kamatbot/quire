@@ -7,7 +7,7 @@ import AppKit
 
 /// Saved reading position. For EPUB: spine item + progression inside it + text anchor
 /// (`<child-index path from body>:<char offset>`). For PDF: `spineIndex` is the page index.
-struct Locator: Codable, Equatable {
+struct Locator: Codable, Equatable, Sendable {
     var spineIndex: Int
     var progression: Double
     var anchor: String?

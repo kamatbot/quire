@@ -4,8 +4,14 @@
 import Foundation
 import Security
 
-/// Secrets in the Keychain (this device only): the person's own Hardcover and Gemini API keys and the MCP key.
+/// Secrets in the Keychain (this device only, readable after first unlock so background syncs work):
+/// the sync session token and the person's own Hardcover and Gemini API keys.
 public enum Keychain {
+    public static var token: String? {
+        get { read("session") }
+        set { write("session", newValue) }
+    }
+
     public static var hardcoverToken: String? {
         get { read("hardcover") }
         set { write("hardcover", newValue) }

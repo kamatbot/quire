@@ -7,6 +7,7 @@ import SwiftUI
 struct SearchView: View {
     let model: EPUBReaderModel
     @Binding var query: String
+    var notice: String? = nil
     let onPick: (BookSearch.Hit, String) -> Void
 
     @State private var hits: [BookSearch.Hit] = []
@@ -27,7 +28,7 @@ struct SearchView: View {
                     return
                 }
                 isSearching = true
-                try? await Task.sleep(for: .milliseconds(150))
+                try? await Task.sleep(for: .milliseconds(100))
                 guard !Task.isCancelled else { return }
                 let chapters = await model.chapterTexts()
                 guard !Task.isCancelled else { return }
@@ -43,6 +44,11 @@ struct SearchView: View {
     @ViewBuilder
     private var content: some View {
         VStack(spacing: 0) {
+            if let cleanNotice {
+                noticeBanner(cleanNotice)
+                    .padding(.horizontal, 12)
+                    .padding(.top, 12)
+            }
             searchBar
                 .padding(12)
             Divider()
@@ -66,6 +72,26 @@ struct SearchView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
+    }
+
+    private var cleanNotice: String? {
+        guard let clean = notice?.trimmingCharacters(in: .whitespacesAndNewlines), !clean.isEmpty else { return nil }
+        return clean
+    }
+
+    private func noticeBanner(_ clean: String) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass.circle")
+                .foregroundStyle(.secondary)
+            Text(clean)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(.fill.quaternary, in: .rect(cornerRadius: 8))
     }
 
     private var searchBar: some View {

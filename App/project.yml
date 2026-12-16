@@ -17,7 +17,7 @@ settings:
     CODE_SIGN_IDENTITY: "-"
     AD_HOC_CODE_SIGNING_ALLOWED: YES
     DEVELOPMENT_TEAM: ""
-    MARKETING_VERSION: "1.0"
+    MARKETING_VERSION: "1.2"
     CURRENT_PROJECT_VERSION: 11
 targets:
   Quire:
@@ -49,7 +49,7 @@ targets:
     type: bundle.unit-test
     platform: macOS
     # Not hosted: compiles the app's non-UI model file directly, so tests never open the user's real library.
-    sources: [Tests, Sources/BookWindow.swift, Sources/Nocturne.swift]
+    sources: [Tests, Sources/BookWindow.swift, Sources/ImportModel.swift, Sources/Appearance.swift, Sources/Nocturne.swift, Sources/ReadingStageState.swift, Sources/WrappedQuoteSelection.swift, Sources/StatsShareCard.swift, Sources/AppNavigation.swift, Sources/ReturnVisitModels.swift]
     dependencies:
       - package: LibraryCore
     settings:

@@ -97,20 +97,24 @@ extension Library {
     }
 
     private static func groupCards(_ db: Database, edges: String, key: String, groups: String, sortName: String) throws -> [SeriesCard] {
+        // Count on the narrow membership index. Only the first three live books per group need
+        // full summaries. CROSS JOIN keeps the bounded cover lookup inside the group loop.
+        let coverOrder = "b.coverSHA IS NULL, b.series, b.seriesIndex, b.sortTitle, b.id"
         let rows = try Row.fetchAll(db, sql: """
-            WITH r AS (
-              SELECT e.\(key) AS gid, b.id,
-                     row_number() OVER w AS n,
-                     count(*) OVER (w ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS cnt,
-                     avg(coalesce(rs.progress, 0)) OVER (w ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS sp
-              FROM \(edges) e JOIN book b ON b.id = e.bookId LEFT JOIN readingState rs ON rs.bookId = b.id AND rs.deleted = 0
-              WHERE b.deleted = 0
-              WINDOW w AS (PARTITION BY e.\(key) ORDER BY b.coverSHA IS NULL, b.series, b.seriesIndex, b.sortTitle, b.id)
+            WITH totals AS (
+              SELECT e.\(key) AS gid, count(*) AS cnt, avg(coalesce(rs.progress, 0)) AS sp
+              FROM \(edges) e LEFT JOIN readingState rs ON rs.bookId = e.bookId AND rs.deleted = 0
+              WHERE e.bookId NOT IN (SELECT id FROM book WHERE deleted = 1)
+              GROUP BY e.\(key)
             )
-            SELECT \(BookSummary.columns), r.cnt, r.sp, r.gid, g.name
-            FROM r JOIN \(groups) g ON g.id = r.gid JOIN book b ON b.id = r.id
+            SELECT \(BookSummary.columns), t.cnt, t.sp, t.gid, g.name
+            FROM totals t JOIN \(groups) g ON g.id = t.gid
+            CROSS JOIN book b ON b.id IN (
+              SELECT b.id FROM \(edges) e JOIN book b ON b.id = e.bookId
+              WHERE e.\(key) = t.gid AND b.deleted = 0 ORDER BY \(coverOrder) LIMIT 3
+            )
             LEFT JOIN readingState rs ON rs.bookId = b.id AND rs.deleted = 0
-            WHERE r.n <= 3 ORDER BY \(sortName) COLLATE NOCASE, r.gid, r.n
+            ORDER BY \(sortName) COLLATE NOCASE, t.gid, \(coverOrder)
             """)
         var cards: [SeriesCard] = []
         var last: DatabaseValue?

@@ -144,6 +144,8 @@ final class EPUBReaderModel: NSObject, WKNavigationDelegate {
     }
 
     let title: String
+    let authors: String?
+    let coverData: Data?
     let manifest: BookManifest
     let library: Library
     let bookId: String
@@ -156,14 +158,33 @@ final class EPUBReaderModel: NSObject, WKNavigationDelegate {
     /// Bookmarks that fall on the current page (the dock's bookmark icon is filled while there are any).
     var pageBookmarks: [String] = []
     private(set) var isReady = false
-    var chromeVisible = false
-    /// The end-of-book page is up (a forward turn ran off the last chapter).
-    var showingEnd = false {
+    var chromeVisible = false {
+        didSet { if !chromeVisible { offerQuoteCard = false } }
+    }
+    var focusStart: Date? {
         didSet {
-            guard showingEnd != oldValue else { return }
-            // Arrow keys belong to the end page while it is up, not to the page behind it.
-            webView.window?.makeFirstResponder(showingEnd ? nil : webView)
+            if focusStart != nil { offerQuoteCard = false }
         }
+    }
+    var offerQuoteCard = false
+    private static let quoteTipKey = "reader.didDiscoverQuoteCards"
+
+    func toggleControlsFromPage() {
+        chromeVisible.toggle()
+        offerQuoteCard = chromeVisible && focusStart == nil && isReady && !defaults.bool(forKey: Self.quoteTipKey)
+    }
+
+    func markQuoteCardsSeen() {
+        defaults.set(true, forKey: Self.quoteTipKey)
+    }
+    /// The end-of-book page is up (a forward turn ran off the last chapter).
+    var showingEnd = false { didSet { if showingEnd != oldValue { syncResponder() } } }
+    /// The look-back panel is up: keys and the wheel must not turn the real page under it.
+    var lookBackOpen = false { didSet { if lookBackOpen != oldValue { syncResponder() } } }
+    /// Arrow keys belong to the end page / look-back panel while it is up, not to the page behind it.
+    private func syncResponder() {
+        let blocked = showingEnd || lookBackOpen
+        webView.window?.makeFirstResponder(blocked ? nil : webView)
     }
     var externalLink: URL?
     var annotations: [Annotation] = [] {
@@ -175,8 +196,24 @@ final class EPUBReaderModel: NSObject, WKNavigationDelegate {
     /// Bookmarks in reading order; rebuilt only when `annotations` changes (it was decoded on every page turn).
     private(set) var bookmarks: [Bookmark] = []
     var editingAnnotation: AnnotationEditorState?
+    /// iPad: the settled text selection the selection sheet is shown for (set by reader.js, never on Mac).
+    var selectionSheet: ReaderSelection?
     /// Time from `open` to the first positioned page.
     private(set) var firstPage: Duration?
+    /// Created on first use, so opening a book doesn't allocate a speech synthesizer.
+    private(set) var readAloud: ReadAloudController?
+    /// Apple Pencil interaction state.
+    /// The book's `dc:language`, used to offer the natural (English) Read Aloud voice.
+    @ObservationIgnored var bookLanguage: String?
+    var pencilColorIndex = UserDefaults.standard.integer(forKey: "ReaderKit.pencilColorIndex")
+    var pencilHighlightCount = 0
+    var pencilToast: String?
+    /// Reversible detour state (External jump / Companion / Highlight / Citation preview).
+    var detourState = ReversibleDetourState()
+    var pendingSearchFallbackQuery: String?
+    var brokenLocatorNotice: String?
+    var brokenLocatorSearchTrigger = 0
+    var didNavigateInDetour = false
 
     var settings: ReaderSettings {
         didSet {
@@ -192,8 +229,8 @@ final class EPUBReaderModel: NSObject, WKNavigationDelegate {
 
     @ObservationIgnored let webView: ReaderWebView
     @ObservationIgnored private let saver: PositionSaver
-    @ObservationIgnored private let defaults: UserDefaults
-    @ObservationIgnored private let lengths: [Int64]
+    @ObservationIgnored let defaults: UserDefaults
+    @ObservationIgnored let lengths: [Int64]
     /// Built once so per-frame work (scrubbing, page turns) is O(1) on a 500+ chapter book:
     /// `starts[i]` = weighted length before spine item i (`Progress.overall`'s weights), `starts.last` = total.
     @ObservationIgnored private let starts: [Int64]
@@ -223,9 +260,12 @@ final class EPUBReaderModel: NSObject, WKNavigationDelegate {
         return js
     }()
 
-    init(library: Library, bookId: String, title: String, manifest: BookManifest, source: BookSource,
-         rules: WKContentRuleList, defaults: UserDefaults = .standard, systemDark: Bool) {
+    init(library: Library, bookId: String, title: String, authors: String? = nil, coverData: Data? = nil,
+         manifest: BookManifest, source: BookSource, rules: WKContentRuleList,
+         defaults: UserDefaults = .standard, systemDark: Bool) {
         self.title = title
+        self.authors = authors
+        self.coverData = coverData
         self.isComic = source.isComic
         self.manifest = manifest
         self.library = library
@@ -238,6 +278,7 @@ final class EPUBReaderModel: NSObject, WKNavigationDelegate {
         self.totalBytes = lengths.reduce(0, +)
         self.spineByHref = spineByHref
         self.defaults = defaults
+        self.pencilColorIndex = defaults.integer(forKey: "ReaderKit.pencilColorIndex")
         self.settings = ReaderSettings.load(from: defaults)
         self.systemDark = systemDark
         self.saver = PositionSaver(library: library, bookId: bookId)
@@ -310,19 +351,110 @@ final class EPUBReaderModel: NSObject, WKNavigationDelegate {
 
     // MARK: - Loading & navigation
 
-    /// Opens at the saved position (or the start).
+    /// Opens at the saved position (or consumes a queued `ReaderNavigationBridge` jump request).
     func open(at locator: Locator?) async {
-        restoredFromSaved = locator != nil
-        if let l = locator {
-            await load(l.spineIndex, l.anchor.map { .anchor($0, fallback: l.progression) } ?? .progression(l.progression))
+        if let request = ReaderNavigationBridge.shared.consume(for: bookId) {
+            await openWithJumpRequest(request, savedLocator: locator)
         } else {
-            await load(0, .start)
+            restoredFromSaved = locator != nil
+            if let l = locator {
+                await loadTarget(l)
+            } else {
+                await load(0, .start)
+            }
         }
         if firstPage == nil {
             // Keys (arrows, space) are handled by reader.js, which needs the web view focused.
             webView.window?.makeFirstResponder(webView)
             firstPage = ContinuousClock.now - openedAt
             log.info("first page in \(self.firstPage!.formatted(.units(allowed: [.milliseconds])), privacy: .public)")
+        }
+    }
+
+    func loadTarget(_ l: Locator) async {
+        await load(l.spineIndex, l.anchor.map { .anchor($0, fallback: l.progression) } ?? .progression(l.progression))
+    }
+
+    private func openWithJumpRequest(_ request: ReaderJumpRequest, savedLocator: Locator?) async {
+        let anchorLocator = savedLocator ?? Locator(spineIndex: 0, progression: 0, anchor: nil)
+        switch ReversibleDetourState.resolveRequest(request, spineCount: manifest.spine.count) {
+        case .locator(let target):
+            if request.isDetour {
+                detourState.beginDetour(returnLocator: anchorLocator, returnToken: nil, source: .externalJump, label: "Saved Place")
+                didNavigateInDetour = true
+            }
+            restoredFromSaved = true
+            await loadTarget(target)
+            if target.anchor == nil && target.progression == 0,
+               let fallback = request.searchFallback {
+                let query = ReversibleDetourState.extractSearchFallbackQuery(from: fallback)
+                if query.count >= 2,
+                   let s = await call("const s = Reader.find(q, 0); return s && JSON.stringify(s)", ["q": query]) {
+                    update(s)
+                }
+            }
+        case .brokenLocator(let query):
+            restoredFromSaved = savedLocator != nil
+            if let l = savedLocator {
+                await loadTarget(l)
+            } else {
+                await load(0, .start)
+            }
+            if request.isDetour {
+                detourState.beginDetour(
+                    returnLocator: anchorLocator,
+                    returnToken: nil,
+                    source: .externalJump,
+                    label: "Saved Place",
+                    brokenLocatorFallback: true,
+                    searchFallbackQuery: query
+                )
+            }
+            didNavigateInDetour = false
+            pendingSearchFallbackQuery = query
+            brokenLocatorNotice = ReversibleDetourState.brokenLocatorNotice
+            brokenLocatorSearchTrigger &+= 1
+        }
+    }
+
+    /// Handles a jump request queued while this book is already open.
+    func applyJumpRequest(_ request: ReaderJumpRequest) async {
+        if request.isDetour && !detourState.isActive {
+            await saver.flush()
+        }
+        let anchorLocator = detourState.returnLocator ?? locator
+        let token = detourState.returnToken ?? captureReturnToken()
+        switch ReversibleDetourState.resolveRequest(request, spineCount: manifest.spine.count) {
+        case .locator(let target):
+            if request.isDetour {
+                detourState.beginDetour(returnLocator: anchorLocator, returnToken: token, source: .externalJump, label: "Saved Place")
+                didNavigateInDetour = true
+            }
+            restoredFromSaved = true
+            await loadTarget(target)
+            if target.anchor == nil && target.progression == 0,
+               let fallback = request.searchFallback {
+                let query = ReversibleDetourState.extractSearchFallbackQuery(from: fallback)
+                if query.count >= 2,
+                   let s = await call("const s = Reader.find(q, 0); return s && JSON.stringify(s)", ["q": query]) {
+                    update(s)
+                }
+            }
+        case .brokenLocator(let query):
+            if request.isDetour {
+                detourState.beginDetour(
+                    returnLocator: anchorLocator,
+                    returnToken: token,
+                    source: .externalJump,
+                    label: "Saved Place",
+                    brokenLocatorFallback: true,
+                    searchFallbackQuery: query
+                )
+            }
+            didNavigateInDetour = false
+            pendingSearchFallbackQuery = query
+            brokenLocatorNotice = ReversibleDetourState.brokenLocatorNotice
+            brokenLocatorSearchTrigger &+= 1
         }
     }
 
@@ -442,6 +574,7 @@ final class EPUBReaderModel: NSObject, WKNavigationDelegate {
 
     /// Scrubber: overall progress 0…1.
     func go(toProgress p: Double) async {
+        commitDetourAsNewPlace()
         let (spine, f) = Progress.locate(lengths: lengths, progress: p)
         if spine == spineIndex, let s = await call("return JSON.stringify(Reader.goTo({f}))", ["f": f]) { update(s) }
         else { await load(spine, .progression(f)) }
@@ -466,16 +599,143 @@ final class EPUBReaderModel: NSObject, WKNavigationDelegate {
         return await task.value
     }
 
-    /// Search hit target: jumps to the hit's chapter if needed, highlights the match, and saves position.
+    /// Search hit target: jumps to the hit's chapter if needed, highlights the match, and saves position (unless detouring).
     func go(to hit: BookSearch.Hit, query: String) async {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty, manifest.spine.indices.contains(hit.spineIndex) else { return }
+        if detourState.isActive {
+            didNavigateInDetour = true
+            detourState.clearBrokenLocatorFallback()
+            brokenLocatorNotice = nil
+        }
         if hit.spineIndex != spineIndex {
             await load(hit.spineIndex, .start)
         }
         if let s = await call("const s = Reader.find(q, n); return s && JSON.stringify(s)",
                               ["q": q, "n": hit.occurrence]) {
             update(s)
+        }
+    }
+
+    /// Jumps back to the pre-detour held position without writing the temporary detour position to `readingState`.
+    func returnFromDetour() async {
+        guard let target = detourState.restoreSavedPlace() else { return }
+        didNavigateInDetour = false
+        pendingSearchFallbackQuery = nil
+        brokenLocatorNotice = nil
+        if locator != target {
+            restoredFromSaved = true
+            await loadTarget(target)
+        }
+    }
+
+    /// Explicitly accepts the previewed detour location as the new reading bookmark/position.
+    func commitDetourAsNewPlace() {
+        guard detourState.isActive else { return }
+        detourState.commitDetourAsNewPlace()
+        didNavigateInDetour = false
+        pendingSearchFallbackQuery = nil
+        brokenLocatorNotice = nil
+        saver.schedule(locator, progress: progress)
+    }
+
+    /// Bookmarks the currently previewed detour passage without overwriting reading progress.
+    @discardableResult
+    func saveDetourPassageBookmark() async -> Bool {
+        guard isReady else { return false }
+        let text = position.text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        let ok = (try? await library.addBookmark(bookId: bookId, locator: locator.json, text: String(text.prefix(80)))) != nil
+        await loadAnnotations()
+        return ok
+    }
+
+    /// Cancels a broken-locator search fallback if the reader dismissed search without jumping.
+    func dismissBrokenLocatorFallbackIfUnmoved() {
+        guard detourState.brokenLocatorFallback, !didNavigateInDetour else { return }
+        _ = detourState.restoreSavedPlace()
+        pendingSearchFallbackQuery = nil
+        brokenLocatorNotice = nil
+    }
+
+    func performDetourLoad(
+        spine: Int,
+        target: Target,
+        source: ReversibleDetourState.Source,
+        label: String
+    ) async {
+        if !detourState.isActive {
+            await saver.flush()
+        }
+        let anchorLocator = detourState.returnLocator ?? locator
+        let token = detourState.returnToken ?? captureReturnToken()
+        detourState.beginDetour(returnLocator: anchorLocator, returnToken: token, source: source, label: label)
+        didNavigateInDetour = true
+        restoredFromSaved = true
+        await load(spine, target)
+    }
+
+    func triggerBrokenLocatorDetour(
+        querySource: String?,
+        source: ReversibleDetourState.Source,
+        label: String
+    ) async {
+        if !detourState.isActive {
+            await saver.flush()
+        }
+        let anchorLocator = detourState.returnLocator ?? locator
+        let token = detourState.returnToken ?? captureReturnToken()
+        let query = ReversibleDetourState.extractSearchFallbackQuery(from: querySource)
+        detourState.beginDetour(
+            returnLocator: anchorLocator,
+            returnToken: token,
+            source: source,
+            label: label,
+            brokenLocatorFallback: true,
+            searchFallbackQuery: query
+        )
+        didNavigateInDetour = false
+        pendingSearchFallbackQuery = query
+        brokenLocatorNotice = ReversibleDetourState.brokenLocatorNotice
+        brokenLocatorSearchTrigger &+= 1
+    }
+
+    /// Jumps to a Companion citation (`Personal Note` or `Book Passage`) using a reversible detour.
+    func jumpToCitation(_ citation: AskEvidenceCitation) async {
+        let label = citation.sourceKind == .personalNote ? "Personal Note" : "Book Passage"
+        if let target = ReversibleDetourState.resolveLocator(citation.locator, spineCount: manifest.spine.count) {
+            let loadKind: Target = target.anchor.map { .anchor($0, fallback: target.progression) } ?? .progression(target.progression)
+            await performDetourLoad(spine: target.spineIndex, target: loadKind, source: .companion, label: label)
+            if target.anchor == nil && target.progression == 0 {
+                let query = ReversibleDetourState.extractSearchFallbackQuery(from: citation.excerpt)
+                if query.count >= 2,
+                   let s = await call("const s = Reader.find(q, 0); return s && JSON.stringify(s)", ["q": query]) {
+                    update(s)
+                }
+            }
+        } else {
+            await triggerBrokenLocatorDetour(querySource: citation.excerpt, source: .companion, label: label)
+        }
+    }
+
+    /// Jumps via reversible detour to a read-so-far mention matching `query` (for Companion Map / Cast).
+    func previewPassage(matching query: String, label: String) async {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if !detourState.isActive {
+            await saver.flush()
+        }
+        let anchorLocator = detourState.returnLocator ?? locator
+        let token = detourState.returnToken ?? captureReturnToken()
+        let maxSpine = min(anchorLocator.spineIndex, max(0, manifest.spine.count - 1))
+        let chapters = await chapterTexts()
+        let readPrefix = ReadText.readSoFar(chapters: chapters, spine: maxSpine, progression: anchorLocator.progression)
+        let hits = BookSearch.search(trimmed, in: readPrefix)
+        if let hit = hits.last ?? hits.first {
+            detourState.beginDetour(returnLocator: anchorLocator, returnToken: token, source: .companion, label: label)
+            didNavigateInDetour = true
+            await go(to: hit, query: trimmed)
+        } else {
+            await triggerBrokenLocatorDetour(querySource: trimmed, source: .companion, label: label)
         }
     }
 
@@ -492,7 +752,7 @@ final class EPUBReaderModel: NSObject, WKNavigationDelegate {
         ucc.addUserScript(WKUserScript(source: source, injectionTime: .atDocumentStart, forMainFrameOnly: true, in: Self.world))
     }
 
-    /// Applies the settings now, and again once if they changed meanwhile: holding A+ relayouts the page as fast as
+    /// Applies the settings now, and again once if they changed meanwhile: holding A+ reflows the page as fast as
     /// it can, instead of queueing one full reflow per step.
     private func schedulePush() {
         if pushing { pushAgain = true; return }
@@ -538,12 +798,40 @@ final class EPUBReaderModel: NSObject, WKNavigationDelegate {
     }
     var locator: Locator { Locator(spineIndex: spineIndex, progression: position.progression, anchor: position.anchor) }
 
+    /// Captures an immutable snapshot of the reader's held place once position restoration has settled.
+    func captureReturnToken() -> ReturnToken? {
+        guard isReady else { return nil }
+        return ReturnToken(
+            bookId: bookId,
+            spineIndex: spineIndex,
+            progression: position.progression,
+            anchor: position.anchor,
+            progress: progress,
+            chapterTitle: chapterTitle,
+            chapterCount: manifest.spine.count
+        )
+    }
+
     func flush() async { await saver.flush() }
+
+    func makeReadAloud() -> ReadAloudController {
+        if let readAloud { return readAloud }
+        let controller = ReadAloudController(defaults: defaults)
+        controller.configureNowPlaying(ReadAloudNowPlayingMetadata(title: title, subtitle: authors, coverImageData: coverData))
+        controller.attach(to: self)
+        readAloud = controller
+        return controller
+    }
+
+    private func scheduleProgressSaveIfAllowed() {
+        guard !detourState.shouldSuppressProgressWrites else { return }
+        saver.schedule(locator, progress: progress)
+    }
 
     private func update(_ json: String) {
         guard let s = try? JSONDecoder().decode(Position.self, from: Data(json.utf8)) else { return }
         position = s
-        saver.schedule(locator, progress: progress)
+        scheduleProgressSaveIfAllowed()
     }
 
     // MARK: - JS bridge
@@ -578,28 +866,38 @@ final class EPUBReaderModel: NSObject, WKNavigationDelegate {
             position = s
             isReady = true
             hasPage = true
-            if restoredFromSaved { restoredFromSaved = false } else { saver.schedule(locator, progress: progress) }
+            if restoredFromSaved { restoredFromSaved = false } else { scheduleProgressSaveIfAllowed() }
             pendingLoad?.resume()
             pendingLoad = nil
             Task { await paintAnnotations() }
         case "state":
             if let s = m.state {
                 position = s
-                saver.schedule(locator, progress: progress)
+                scheduleProgressSaveIfAllowed()
             }
         case "turn":
             Task { if m.dir ?? 1 > 0 { await next() } else { await previous() } }
         case "edge":
             Task { if m.dir ?? 1 > 0 { await advancePastSpine() } else { await load(spineIndex - 1, .end) } }
         case "tap":
-            chromeVisible.toggle()
+            toggleControlsFromPage()
         case "link":
             if let href = m.href, href.count < 4096, let url = URL(string: href) { follow(url) }
+        case "brightness": break
         case "annotation":
             if let id = m.id { openAnnotation(id: id) }
+        case "pencilHighlight":
+            if var s = SelectionEvent.decode(body) {
+                s.spineIndex = spineIndex
+                Task { await pencilHighlight(s) }
+            }
+        case "select": break
         default: break
         }
     }
+
+    // MARK: - Brightness (iPad)
+
 
     // MARK: - WKNavigationDelegate
 
@@ -607,6 +905,8 @@ final class EPUBReaderModel: NSObject, WKNavigationDelegate {
     func follow(_ url: URL) {
         if url.scheme == BookSchemeHandler.scheme {
             if let path = BookSchemeHandler.zipPath(url), let spine = spineIndex(of: path) {
+                // Plain in-book links (contents pages, footnotes) move the reading place like a page turn.
+                // A detour here would stop position saving until the user tapped the return pill.
                 Task { await go(toSpine: spine, fragment: url.fragment) }
             }
         } else if ["http", "https", "mailto"].contains(url.scheme?.lowercased() ?? "") {

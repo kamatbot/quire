@@ -32,7 +32,7 @@ public struct MetadataCandidate: Sendable, Hashable {
 public enum MetadataLookup {
     static let maxResponseBytes = 4 << 20
     static let maxCoverBytes = 15 << 20
-    static let userAgent = "Quire/1.0 (https://github.com/kamatbot/quire)"
+    static let userAgent = "Quire/1.0 (https://quire.kamats.us)"
 
     struct OpenLibraryHit: Sendable {
         var candidate: MetadataCandidate

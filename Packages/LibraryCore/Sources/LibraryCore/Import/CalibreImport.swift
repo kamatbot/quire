@@ -15,6 +15,8 @@ public struct CalibreImportReport: Sendable, Equatable {
         }
     }
 
+    public fileprivate(set) var importedIDs: [String] = []
+    public fileprivate(set) var duplicateIDs: [String] = []
     public var imported = 0
     public var duplicates = 0
     public var skipped: [Skipped] = []
@@ -65,8 +67,8 @@ extension Library {
         }
         for (entry, result) in zip(entries, results) {
             switch result {
-            case .imported: report.imported += 1
-            case .duplicate: report.duplicates += 1 // existing books are left untouched (not dirtied, not re-synced)
+            case .imported(let id): report.imported += 1; report.importedIDs.append(id)
+            case .duplicate(let id): report.duplicates += 1; report.duplicateIDs.append(id) // existing books are left untouched (not dirtied, not re-synced)
             case .failed(let reason): report.skipped.append(.init(title: entry.title, reason: reason))
             }
         }
