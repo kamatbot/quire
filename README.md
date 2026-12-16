@@ -7,8 +7,6 @@ A fast, native ebook library and reader for Apple Silicon Macs, built to be run 
 Quire opens a 10,000-book library instantly and reads EPUB, PDF, MOBI, AZW3 and CBZ. Your library lives on your Mac:
 no account, no cloud.
 
-## MCP: your library, in your AI's hands
-
 Quire includes a local [Model Context Protocol](https://modelcontextprotocol.io) server. Turn it on from the MCP
 button in the sidebar, copy the command for your agent, and ask in plain words:
 
