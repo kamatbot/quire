@@ -1,5 +1,7 @@
 # Quire
 
+![Quire](docs/hero.webp)
+
 A fast, native ebook library and reader for Apple Silicon Macs, built to be run by your AI as well as by you.
 
 Quire opens a 10,000-book library instantly and reads EPUB, PDF, MOBI, AZW3 and CBZ. Your library lives on your Mac:
